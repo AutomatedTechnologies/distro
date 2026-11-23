@@ -24,10 +24,10 @@ permissions:
 # below were set by the reviewed workflow change that converted this
 # pipeline (V5-T6 pilot, 2026-11-10). Builds never resolve "latest".
 env:
-  REGISTRY_SNAPSHOT_VERSION: v7-0034
-  REGISTRY_SNAPSHOT_SHA256: 324e5b56cffc71385e735945df993bbe77426347b30cee75cb10ea203ff88c68
-  REGISTRY_MANIFEST_URL: https://detroitautomationacademy.com/registry/v7-0034/registry-manifest.json
-  REGISTRY_SNAPSHOT_URL: https://detroitautomationacademy.com/registry/v7-0034/registry.db
+  REGISTRY_SNAPSHOT_VERSION: v11-0077
+  REGISTRY_SNAPSHOT_SHA256: b34f6c5a87beeed6d55362edd37ce111e8c590545663c8d1f730b35ae8b85bed
+  REGISTRY_MANIFEST_URL: https://detroitautomationacademy.com/registry/v11-0077/registry-manifest.json
+  REGISTRY_SNAPSHOT_URL: https://detroitautomationacademy.com/registry/v11-0077/registry.db
 
 jobs:
   build:
@@ -174,7 +174,7 @@ jobs:
 
           BUILD STAMP — Built: $BUILT · Build: $ASSIGNED_TAG (CI run ${{ github.run_id }}) · Agent: Forge · Authorized: J. Spencer Smith, $STAMP_DIRECTIVE
 
-          Registry snapshot: sha256:$REGISTRY_SNAPSHOT_SHA256 · schema v7 · ledger changes/0034 · manifest $REGISTRY_MANIFEST_URL"
+          Registry snapshot: sha256:$REGISTRY_SNAPSHOT_SHA256 · schema v11 · ledger changes/0077 · manifest $REGISTRY_MANIFEST_URL"
           if [ -n "${{ inputs.version_override }}" ]; then
             gh release delete "$ASSIGNED_TAG" --yes --cleanup-tag || true
           fi

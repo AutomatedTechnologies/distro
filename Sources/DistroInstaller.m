@@ -176,7 +176,16 @@ static NSString *DistroFindAppBundle(NSString *root) {
 // identity being replaced; a stale record pointing at an unrelated
 // app is never acted on), any bundle in /Applications or
 // ~/Applications whose on-disk identity is being replaced, and any
-// bundle already at the destination. App data is stored separately
+// bundle already at the destination WHEN its on-disk identity is
+// also being replaced. Identity guard (2026-11-23, the Photos
+// collision): a bundle at the destination whose
+// CFBundleIdentifier is NOT an identity this install replaces is
+// another application's property — it is never moved, and the
+// install stops with error 18 naming the conflict. (Test-1 of
+// Photos — Academy Build shipped a bundle named Photos.app; its
+// destination was Apple's own /Applications/Photos.app, and the
+// pre-guard code tried to Trash it, stopping only on permissions.)
+// App data is stored separately
 // (~/Library/Application Support/<bundle ID> and its kin) and is
 // never deleted, moved, or read here.
 + (BOOL)runPreflightForEntry:(DistroAppEntry *)entry
@@ -254,8 +263,31 @@ static NSString *DistroFindAppBundle(NSString *root) {
         }
     }
     if ([fm fileExistsAtPath:dest] && ![seenPaths containsObject:dest]) {
-        [candidates addObject:dest];
-        [seenPaths addObject:dest];
+        // Identity guard (2026-11-23): the destination joins the
+        // removal candidates ONLY when the bundle already there
+        // carries an identity this install replaces. On any other
+        // identity — or an unreadable one — the install stops here,
+        // before anything is changed, and nothing is moved.
+        NSString *destID = DistroBundleIdentifierAtPath(dest);
+        if (destID != nil && [identitySet containsObject:destID]) {
+            [candidates addObject:dest];
+            [seenPaths addObject:dest];
+        } else {
+            if (error) *error = DistroInstallError(18,
+                [NSString stringWithFormat:
+                    @"Another application already occupies %@ — %@, "
+                    @"whose bundle identity (%@) is not the identity "
+                    @"this install replaces (%@). Distro will not move "
+                    @"another application's bundle, so the install "
+                    @"stopped before anything was changed. If that "
+                    @"application is yours to remove, move it yourself "
+                    @"and try again; otherwise report the name "
+                    @"conflict to the Academy.",
+                    dest, [dest lastPathComponent],
+                    destID != nil ? destID : @"unreadable",
+                    newBundleID != nil ? newBundleID : @"unreadable"]);
+            return NO;
+        }
     }
     for (NSString *path in candidates) {
         NSError *trashError = nil;
@@ -412,6 +444,28 @@ static NSString *DistroFindAppBundle(NSString *root) {
     NSString *bundlePath = [rec objectForKey:@"bundlePath"];
     NSFileManager *fm = [NSFileManager defaultManager];
     if (bundlePath != nil && [fm fileExistsAtPath:bundlePath]) {
+        // Identity guard (2026-11-23, same rule as pre-flight): the
+        // recorded path is acted on only when the bundle on disk
+        // still carries the bundle ID the record was written for. A
+        // different or unreadable identity at that path is another
+        // application's bundle — never Trash it; stop and keep the
+        // record, so the catalog state stays honest.
+        NSString *recordedID = [rec objectForKey:@"bundleID"];
+        if (recordedID != nil) {
+            NSString *onDiskID = DistroBundleIdentifierAtPath(bundlePath);
+            if (onDiskID == nil || ![onDiskID isEqualToString:recordedID]) {
+                if (error) *error = DistroInstallError(32,
+                    [NSString stringWithFormat:
+                        @"The bundle at %@ carries bundle identity %@, "
+                        @"not the %@ this install record belongs to, so "
+                        @"Distro will not move it. The uninstall stopped "
+                        @"and the record was kept.",
+                        bundlePath,
+                        onDiskID != nil ? onDiskID : @"(unreadable)",
+                        recordedID]);
+                return NO;
+            }
+        }
         NSError *trashError = nil;
         if (![fm trashItemAtURL:[NSURL fileURLWithPath:bundlePath]
                resultingItemURL:NULL error:&trashError]) {
