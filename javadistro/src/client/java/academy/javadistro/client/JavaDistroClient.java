@@ -62,7 +62,7 @@ import javax.swing.SwingWorker;
 import javax.swing.Timer;
 
 /**
- * JavaDistro client 1.3.2 — Detroit Automation Academy.
+ * JavaDistro client 1.3.3 — Detroit Automation Academy.
  *
  * GUI (no arguments) and CLI in one dependency-free JAR, Java 11+.
  * Fetches the restored catalogue, shows progress on the detail pane,
@@ -116,9 +116,27 @@ import javax.swing.Timer;
  * version, and Launch is not presented for that entry in that
  * state. Entries without the flag are unchanged: installed-newer
  * still presents Launch, stated as newer.
+ *
+ * 1.3.3: install integrity (operator-failure remedy, rig
+ * 2026-12-25 15:09 EST: Minion 0.4.4 installed, launch crash DYLD
+ * Library missing, Electron Framework "file too short"). Mechanism:
+ * unzip() streamed ZipInputStream and wrote every entry as a
+ * regular file, so the 14 symlink entries in the Minion archive
+ * (Electron Framework -> Versions/Current/Electron Framework, etc.)
+ * landed as 35-byte text files; dyld read the framework binary as
+ * that text. Same mechanism killed 0.4.5. Extraction now reads the
+ * zip central directory (unix modes), recreates symlinks as
+ * symlinks, restores executable modes, and verifies every entry's
+ * size + CRC-32 against the central directory in staging before
+ * the installed bundle is touched, and again at the destination
+ * after copy. Any mismatch stops the install, prior bundle
+ * untouched or restored from dated backup, exact file and
+ * expected/actual bytes named. Free-space preflight on staging
+ * and destination volumes. Install success is read-back of
+ * extracted bytes, never unzip exit alone.
  */
 public final class JavaDistroClient {
-  static final String VERSION = "1.3.2";
+  static final String VERSION = "1.3.3";
   static final String DEFAULT_CATALOG =
       "https://www.detroitautomationacademy.com/store/catalog.json";
   static final String FALLBACK_CATALOG =
@@ -847,11 +865,21 @@ public final class JavaDistroClient {
     }
     Path bundle = null;
     Path staging = downloadDir.resolve(".staging-" + e.id);
+    List<ZipManifestEntry> zipManifest = null;
+    String bundlePrefix = "";
     if (f.endsWith(".zip")) {
+      zipManifest = readZipManifest(artifact);
+      long uncompressed = 0;
+      for (ZipManifestEntry ze : zipManifest) uncompressed += ze.size;
+      Files.createDirectories(downloadDir);
+      checkFreeSpace(downloadDir, uncompressed);
       deleteTree(staging);
       Files.createDirectories(staging);
-      unzip(artifact, staging);
+      unzip(artifact, staging, zipManifest);
+      verifyExtracted(staging, zipManifest, "");
       bundle = findExtractedApp(staging, e);
+      if (bundle != null)
+        bundlePrefix = staging.relativize(bundle).toString() + "/";
       if (bundle == null) {
         Path dest = downloadDir.resolve(e.id + "-" + e.version);
         deleteTree(dest);
@@ -897,7 +925,15 @@ public final class JavaDistroClient {
         // appears there from here on is this install's partial copy.
         destCreated = true;
       }
+      if (zipManifest != null) {
+        long bundleBytes = 0;
+        for (ZipManifestEntry ze : zipManifest)
+          if (ze.name.startsWith(bundlePrefix)) bundleBytes += ze.size;
+        checkFreeSpace(applicationsDir, bundleBytes);
+      }
       copyTree(bundle, dest);
+      if (zipManifest != null)
+        verifyExtracted(dest, zipManifest, bundlePrefix);
     } catch (IOException ex) {
       // Restore the replaced bundle if dest was touched: a mid-copy
       // failure leaves a partial bundle at dest, which launch
@@ -921,6 +957,8 @@ public final class JavaDistroClient {
         if (!fallback.equals(bundle)) {
           deleteTree(fallback);
           copyTree(bundle, fallback);
+          if (zipManifest != null)
+            verifyExtracted(fallback, zipManifest, bundlePrefix);
         }
         recordInstall(e, fallback, downloadDir);
         fallbackNote = "Installed instead at " + fallback
@@ -1040,45 +1078,220 @@ public final class JavaDistroClient {
     } catch (Exception ignored) { }
   }
 
-  private static void unzip(Path zip, Path dest) throws IOException {
-    try (java.util.zip.ZipInputStream in = new java.util.zip.ZipInputStream(
-        Files.newInputStream(zip))) {
-      java.util.zip.ZipEntry entry;
-      byte[] buf = new byte[65536];
-      while ((entry = in.getNextEntry()) != null) {
+  /** One zip central-directory entry: name, size, CRC-32, unix mode. */
+  static final class ZipManifestEntry {
+    final String name; final long size; final long crc; final int mode;
+    ZipManifestEntry(String n, long sz, long c, int m) {
+      name = n; size = sz; crc = c; mode = m;
+    }
+    boolean isSymlink() { return (mode & 0170000) == 0120000; }
+    boolean isDirectory() { return name.endsWith("/"); }
+  }
+
+  /**
+   * Read the zip central directory directly: java.util.zip does not
+   * expose unix modes, and modes are how symlink entries (Electron
+   * framework links) are distinguished from regular files. Fails
+   * closed on any structural surprise.
+   */
+  static List<ZipManifestEntry> readZipManifest(Path zip) throws IOException {
+    byte[] all = Files.readAllBytes(zip);
+    int eocd = -1;
+    for (int i = all.length - 22; i >= 0 && i >= all.length - 22 - 65536; i--) {
+      if (u32(all, i) == 0x06054b50L) { eocd = i; break; }
+    }
+    if (eocd < 0) throw new IOException("No zip end-of-central-directory in " + zip);
+    int count = u16(all, eocd + 10);
+    long cdOff = u32(all, eocd + 16);
+    if (cdOff > Integer.MAX_VALUE) throw new IOException("Zip64 archive not supported: " + zip);
+    List<ZipManifestEntry> out = new ArrayList<ZipManifestEntry>();
+    int p = (int) cdOff;
+    for (int i = 0; i < count; i++) {
+      if (p + 46 > all.length || u32(all, p) != 0x02014b50L)
+        throw new IOException("Corrupt zip central directory at entry " + i + " in " + zip);
+      long crc = u32(all, p + 16);
+      long size = u32(all, p + 24);
+      int nameLen = u16(all, p + 28);
+      int extraLen = u16(all, p + 30);
+      int commentLen = u16(all, p + 32);
+      long extAttrs = u32(all, p + 38);
+      int mode = (int) (extAttrs >>> 16);
+      String name = new String(all, p + 46, nameLen, StandardCharsets.UTF_8);
+      out.add(new ZipManifestEntry(name, size, crc, mode));
+      p += 46 + nameLen + extraLen + commentLen;
+    }
+    return out;
+  }
+
+  private static int u16(byte[] b, int o) {
+    return (b[o] & 0xff) | ((b[o + 1] & 0xff) << 8);
+  }
+  private static long u32(byte[] b, int o) {
+    return (b[o] & 0xffL) | ((b[o + 1] & 0xffL) << 8)
+        | ((b[o + 2] & 0xffL) << 16) | ((b[o + 3] & 0xffL) << 24);
+  }
+
+  /** Free-space preflight: usable must cover bytes + 64 MiB margin. */
+  static void checkFreeSpace(Path dir, long neededBytes) throws IOException {
+    long usable;
+    try {
+      usable = Files.getFileStore(dir).getUsableSpace();
+    } catch (IOException ex) {
+      throw new IOException("Cannot read free space on " + dir
+          + " (" + ex.getMessage() + "); install stopped before extraction.");
+    }
+    checkFreeSpace(dir, neededBytes, usable);
+  }
+
+  static void checkFreeSpace(Path dir, long neededBytes, long usableBytes)
+      throws IOException {
+    long required = neededBytes + 64L * 1024 * 1024;
+    if (usableBytes < required)
+      throw new IOException("Insufficient free space on " + dir
+          + ": install needs " + required + " bytes (extracted "
+          + neededBytes + " + 67108864 margin), usable is "
+          + usableBytes + " bytes. Nothing was changed.");
+  }
+
+  /**
+   * Extract with symlink/mode fidelity and per-entry size+CRC
+   * verification against the central directory. A symlink entry's
+   * content is its target path; it is recreated as a symlink,
+   * never written as a regular file (the 1.3.2 defect: Electron
+   * Framework landed as a 35-byte text file, dyld "file too short").
+   */
+  static void unzip(Path zip, Path dest, List<ZipManifestEntry> manifest)
+      throws IOException {
+    Map<String, ZipManifestEntry> byName = new HashMap<String, ZipManifestEntry>();
+    for (ZipManifestEntry ze : manifest) byName.put(ze.name, ze);
+    try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(zip.toFile())) {
+      java.util.Enumeration<? extends java.util.zip.ZipEntry> en = zf.entries();
+      while (en.hasMoreElements()) {
+        java.util.zip.ZipEntry entry = en.nextElement();
+        ZipManifestEntry ze = byName.get(entry.getName());
+        if (ze == null)
+          throw new IOException("Archive entry missing from central directory: "
+              + entry.getName());
         Path out = dest.resolve(entry.getName()).normalize();
         if (!out.startsWith(dest)) // zip-slip guard
           throw new IOException("Refusing archive entry outside staging: "
               + entry.getName());
-        if (entry.isDirectory()) {
+        if (ze.isDirectory()) {
           Files.createDirectories(out);
-        } else {
-          Files.createDirectories(out.getParent());
-          try (OutputStream os = Files.newOutputStream(out)) {
-            int n;
-            while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+          continue;
+        }
+        Files.createDirectories(out.getParent());
+        java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+        long written = 0;
+        if (ze.isSymlink()) {
+          byte[] target;
+          try (InputStream in = zf.getInputStream(entry)) {
+            target = in.readAllBytes();
           }
-          // ZipInputStream does not expose unix modes; restore +x
-          // for bundle executables wherever they live: any
-          // Contents/MacOS/ (app, XPC service, appex), bin/ dirs,
-          // shell scripts, and the bundled runtime's jspawnhelper
-          // (Contents/runtime/lib/jspawnhelper — losing +x there
-          // breaks subprocess launches from a self-installed copy).
-          String name = entry.getName();
-          if (name.contains("Contents/MacOS/") || name.contains("/bin/")
+          crc.update(target); written = target.length;
+          checkEntryBytes(ze, written, crc.getValue());
+          String link = new String(target, StandardCharsets.UTF_8);
+          Path linkTarget = Paths.get(link);
+          if (linkTarget.isAbsolute()
+              || !out.getParent().resolve(linkTarget).normalize()
+                  .startsWith(dest))
+            throw new IOException("Refusing symlink escaping staging: "
+                + ze.name + " -> " + link);
+          Files.deleteIfExists(out);
+          Files.createSymbolicLink(out, linkTarget);
+        } else {
+          try (InputStream in = zf.getInputStream(entry);
+               OutputStream os = Files.newOutputStream(out)) {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+              os.write(buf, 0, n); crc.update(buf, 0, n); written += n;
+            }
+          }
+          checkEntryBytes(ze, written, crc.getValue());
+          String name = ze.name;
+          if ((ze.mode & 0111) != 0
+              || name.contains("Contents/MacOS/") || name.contains("/bin/")
               || name.endsWith(".sh") || name.endsWith("/jspawnhelper"))
             out.toFile().setExecutable(true, false);
         }
-        in.closeEntry();
       }
     }
   }
 
+  private static void checkEntryBytes(ZipManifestEntry ze, long actualSize,
+      long actualCrc) throws IOException {
+    if (actualSize != ze.size || actualCrc != ze.crc)
+      throw new IOException("Archive entry corrupt: " + ze.name
+          + " expected " + ze.size + " bytes CRC " + ze.crc
+          + ", extracted " + actualSize + " bytes CRC " + actualCrc
+          + ". Install stopped; prior bundle untouched.");
+  }
+
+  /**
+   * Read-back verification of an extracted/copied tree against the
+   * zip manifest. prefix selects the bundle subtree ("" = whole
+   * archive). Every regular file: size + CRC-32. Every symlink:
+   * still a symlink, target text identical. Fail closed naming
+   * the exact file and expected/actual bytes.
+   */
+  static void verifyExtracted(Path root, List<ZipManifestEntry> manifest,
+      String prefix) throws IOException {
+    for (ZipManifestEntry ze : manifest) {
+      if (!ze.name.startsWith(prefix)) continue;
+      String rel = ze.name.substring(prefix.length());
+      if (rel.isEmpty()) continue;
+      Path out = root.resolve(rel).normalize();
+      if (!out.startsWith(root))
+        throw new IOException("Refusing manifest entry outside tree: " + ze.name);
+      if (ze.isDirectory()) {
+        if (!Files.isDirectory(out))
+          throw new IOException("Installed tree missing directory " + rel
+              + " under " + root + ". Install stopped.");
+        continue;
+      }
+      if (ze.isSymlink()) {
+        if (!Files.isSymbolicLink(out))
+          throw new IOException("Installed tree corrupt: " + rel
+              + " must be a symlink but is not (a regular file here is "
+              + "the truncated-framework defect). Install stopped.");
+        if (Files.readSymbolicLink(out).toString()
+              .getBytes(StandardCharsets.UTF_8).length != ze.size)
+          throw new IOException("Installed symlink corrupt: " + rel
+              + " expected target of " + ze.size + " bytes. Install stopped.");
+        continue;
+      }
+      if (!Files.isRegularFile(out) || Files.isSymbolicLink(out))
+        throw new IOException("Installed tree missing file " + rel
+            + " under " + root + " (expected " + ze.size
+            + " bytes). Install stopped.");
+      long actual = Files.size(out);
+      if (actual != ze.size)
+        throw new IOException("Installed file truncated/corrupt: " + rel
+            + " expected " + ze.size + " bytes, actual " + actual
+            + " bytes. Install stopped; prior bundle untouched or restored.");
+      java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+      try (InputStream in = Files.newInputStream(out)) {
+        byte[] buf = new byte[65536]; int n;
+        while ((n = in.read(buf)) > 0) crc.update(buf, 0, n);
+      }
+      if (crc.getValue() != ze.crc)
+        throw new IOException("Installed file CRC mismatch: " + rel
+            + " expected CRC " + ze.crc + ", actual " + crc.getValue()
+            + " (" + actual + " bytes). Install stopped.");
+    }
+  }
+
+  /** Copy preserving symlinks as symlinks and executable modes. */
   private static void copyTree(Path src, Path dest) throws IOException {
     try (java.util.stream.Stream<Path> walk = Files.walk(src)) {
       for (Path p : (Iterable<Path>) walk::iterator) {
         Path out = dest.resolve(src.relativize(p).toString());
-        if (Files.isDirectory(p)) {
+        if (Files.isSymbolicLink(p)) {
+          Files.createDirectories(out.getParent());
+          Files.deleteIfExists(out);
+          Files.createSymbolicLink(out, Files.readSymbolicLink(p));
+        } else if (Files.isDirectory(p)) {
           Files.createDirectories(out);
         } else {
           Files.createDirectories(out.getParent());

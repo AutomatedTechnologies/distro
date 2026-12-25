@@ -4,7 +4,7 @@ import java.nio.file.*;
 import java.util.*;
 
 /**
- * JavaDistro 1.3.2: allowDowngrade previous-version Install path.
+ * JavaDistro 1.3.3: allowDowngrade previous-version Install path.
  * Rig defect 2026-12-25 14:59 EST: with defective Minion 0.4.5
  * installed, "Minion (previous version)" 0.4.4 presented Launch
  * (opening 0.4.5) and no Install. Census 0179's launch-state claim
@@ -12,7 +12,7 @@ import java.util.*;
  * parse + overlay carry of the flag, ordinary-entry behavior
  * unchanged, and per-entry mapping for all 24 catalogue entries
  * (live ids/versions/bundleIds read 2026-12-25, census 0179;
- * distro at the 1.3.2 this build publishes).
+ * distro at the 1.3.3 this build publishes).
  */
 public class DowngradeTest {
   static int pass = 0, fail = 0;
@@ -38,10 +38,10 @@ public class DowngradeTest {
   }
 
   public static void main(String[] a) throws Exception {
-    check("VERSION is 1.3.2", JavaDistroClient.VERSION.equals("1.3.2"));
-    check("about text carries 1.3.2, no runtime version",
+    check("VERSION is 1.3.3", JavaDistroClient.VERSION.equals("1.3.3"));
+    check("about text carries 1.3.3, no runtime version",
         JavaDistroClient.aboutText().equals(
-            "JavaDistro\nVersion 1.3.2\nDetroit Automation Academy"));
+            "JavaDistro\nVersion 1.3.3\nDetroit Automation Academy"));
 
     JavaDistroClient.Entry prev = e("minion-previous",
         "Minion (previous version)", "0.4.4", true);
@@ -207,8 +207,8 @@ public class DowngradeTest {
       {"switchboard", "Workbench", "staged-v1-28",
        "com.detroitautomationacademy.workbench", "Workbench.app",
        "staged-v1-28"},
-      {"distro", "JavaDistro", "1.3.2",
-       "com.detroitautomationacademy.javadistro", "JavaDistro.app", "1.3.2"},
+      {"distro", "JavaDistro", "1.3.3",
+       "com.detroitautomationacademy.javadistro", "JavaDistro.app", "1.3.3"},
       {"minion", "Minion", "0.4.5",
        "com.detroitautomationacademy.minion", "Minion.app", "0.4.5"},
       {"minion-previous", "Minion (previous version)", "0.4.4",

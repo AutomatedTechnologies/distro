@@ -1,4 +1,4 @@
-# JavaDistro client 1.3.2 — Available Updates, installs to /Applications
+# JavaDistro client 1.3.3 — Available Updates, installs to /Applications
 
 Detroit Automation Academy. The Java client for the restored catalogue
 at https://www.detroitautomationacademy.com/store/catalog.json
@@ -6,7 +6,7 @@ at https://www.detroitautomationacademy.com/store/catalog.json
 
 ## Run
 
-No Java installation required. 1.3.2 bundles a trimmed Java runtime
+No Java installation required. 1.3.3 bundles a trimmed Java runtime
 (Eclipse Temurin 17.0.8.1+1, jlink; GPL-2.0 with Classpath Exception,
 notices in `JavaDistro.app/Contents/runtime/legal/`).
 
@@ -18,7 +18,7 @@ notices in `JavaDistro.app/Contents/runtime/legal/`).
 Appearance: Auto follows macOS Dark Mode (including changes while
 running); Light and Dark override it. The choice persists.
 
-1.3.2 adds the allowDowngrade catalogue flag. A previous-version
+1.3.3 fixes install integrity: archive symlink entries (Electron framework links) are recreated as symlinks instead of regular text files, and every extracted file is verified by size and CRC-32 against the archive before the installed bundle is touched and again after copy; a mismatch stops the install with the prior bundle intact. Free space is checked before extraction. 1.3.2 added the allowDowngrade catalogue flag. A previous-version
 entry kept in parallel with a newer release of the same bundle
 (Minion (previous version) 0.4.4 beside Minion 0.4.5, one shared
 Minion.app) now presents Install when the newer version is
