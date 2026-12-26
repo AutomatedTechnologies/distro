@@ -109,7 +109,7 @@ public class InstallIntegrityTest {
   }
 
   public static void main(String[] a) throws Exception {
-    check("VERSION is 1.3.3", JavaDistroClient.VERSION.equals("1.3.3"));
+    check("VERSION is 1.4.0", JavaDistroClient.VERSION.equals("1.4.0"));
     Path tmp = Files.createTempDirectory("jd-integrity");
     byte[] big = pattern(8 * 1024 * 1024 + 12345, 3);
     Path zip = tmp.resolve("fixture.zip");

@@ -62,7 +62,7 @@ import javax.swing.SwingWorker;
 import javax.swing.Timer;
 
 /**
- * JavaDistro client 1.3.3 — Detroit Automation Academy.
+ * JavaDistro client 1.4.0 — Detroit Automation Academy.
  *
  * GUI (no arguments) and CLI in one dependency-free JAR, Java 11+.
  * Fetches the restored catalogue, shows progress on the detail pane,
@@ -134,9 +134,30 @@ import javax.swing.Timer;
  * expected/actual bytes named. Free-space preflight on staging
  * and destination volumes. Install success is read-back of
  * extracted bytes, never unzip exit alone.
+ *
+ * 1.4.0: MODEL entry type ("type":"model", category "Local LLMs",
+ * modelFile / ollamaTag / cluster). Absent type or "app" is the
+ * existing behaviour, byte-compatible parsing of app entries.
+ * A model installs its single file to
+ * ~/Library/Application Support/JavaDistro/models/<modelFile>
+ * (never /Applications, no .app identity path), pin-verified by
+ * size + SHA-256 before it presents installed; a partial or
+ * failed download never presents installed. Launch-state
+ * semantics preserved: absent = Install; file evidenced matching
+ * the catalogue size + SHA-256 = Launch; a present file with no
+ * matching evidence = version unknown, Reinstall primary, never
+ * dressed as current; a present file matching the recorded
+ * install manifest while the catalogue pin/version has moved =
+ * Update. Launch runs the downloaded file truthfully through
+ * Ollama when present (generated Modelfile FROM the file, then
+ * ollama create + ollama run in Terminal; embedding models are
+ * stated as embedding and shown, not chat-run); without Ollama
+ * the file is revealed in Finder and Ollama is stated required.
+ * Open Installed Location reveals that entry's own model file
+ * selected, never the parent folder or a neighbour.
  */
 public final class JavaDistroClient {
-  static final String VERSION = "1.3.3";
+  static final String VERSION = "1.4.0";
   static final String DEFAULT_CATALOG =
       "https://www.detroitautomationacademy.com/store/catalog.json";
   static final String FALLBACK_CATALOG =
@@ -146,7 +167,36 @@ public final class JavaDistroClient {
     String id = "", name = "", category = "", license = "", minMacOS = "";
     String tagline = "", description = "", status = "", version = "";
     String sha256 = "", downloadURL = "", iconURL = "", bundleId = "";
+    String sourceURL = "";
     long sizeBytes;
+    /**
+     * Entry type: "app" (absent in the catalogue = app, the
+     * pre-1.4.0 behaviour) or "model" (a downloadable local LLM
+     * file, category "Local LLMs"). Model-only fields below are
+     * empty/false for apps.
+     */
+    String type = "app";
+    /** Model filename installed under the models directory. */
+    String modelFile = "";
+    /** Ollama library tag for reference, or "" when null/absent. */
+    String ollamaTag = "";
+    /** Catalogue cluster flag for a model entry. */
+    boolean cluster;
+
+    boolean isModel() { return "model".equals(type); }
+
+    /**
+     * Embedding model, stated as such wherever launch is offered:
+     * no catalogue field carries it, so it is read from the
+     * entry's own id/name/tagline/description naming an embedding
+     * model. An embedding model is never chat-run.
+     */
+    boolean isEmbedding() {
+      if (!isModel()) return false;
+      String hay = (id + " " + name + " " + tagline + " " + description)
+          .toLowerCase(Locale.US);
+      return hay.contains("embed");
+    }
     /**
      * Catalogue flag (default false/absent): when the installed
      * version is evidenced newer than this entry, Install is the
@@ -172,6 +222,22 @@ public final class JavaDistroClient {
        .append(" (").append(sizeBytes).append(" bytes)\n");
       b.append("SHA-256:   ").append(sha256).append('\n');
       b.append("Download:  ").append(downloadURL).append('\n');
+      if (isModel()) {
+        b.append("Type:      Local LLM model")
+         .append(isEmbedding() ? " (embedding)" : "").append('\n');
+        b.append("Model file: ").append(modelFileName(this)).append('\n');
+        b.append("Installs to: ")
+         .append(defaultModelsDir().resolve(modelFileName(this)))
+         .append('\n');
+        b.append("Ollama tag: ")
+         .append(ollamaTag.isEmpty() ? "none" : ollamaTag).append('\n');
+        b.append("Cluster:   ").append(cluster ? "yes" : "no").append('\n');
+        if (!sourceURL.isEmpty())
+          b.append("Source:    ").append(sourceURL).append('\n');
+        b.append("Runs with Ollama, from the downloaded file; "
+            + "without Ollama the file is revealed and Ollama is "
+            + "stated required.\n");
+      }
       return b.toString();
     }
   }
@@ -271,6 +337,15 @@ public final class JavaDistroClient {
       r.minMacOS = c.minMacOS; r.license = c.license; r.category = c.category;
       r.allowDowngrade = c.allowDowngrade;
       if (!c.bundleId.isEmpty()) r.bundleId = c.bundleId;
+      if (!c.sourceURL.isEmpty()) r.sourceURL = c.sourceURL;
+      // Model fields: the core catalogue wins when it carries the
+      // model; a core entry still typed app never strips model
+      // fields the rich catalogue already carries.
+      if (c.isModel()) {
+        r.type = "model"; r.modelFile = c.modelFile;
+        r.ollamaTag = c.ollamaTag; r.cluster = c.cluster;
+        if (r.category.isEmpty()) r.category = "Local LLMs";
+      }
       if (r.name.isEmpty()) r.name = c.name;
       if (r.tagline.isEmpty()) r.tagline = c.tagline;
     }
@@ -302,8 +377,29 @@ public final class JavaDistroClient {
       e.version = Json.str(m, "version"); e.sha256 = Json.str(m, "sha256");
       e.downloadURL = Json.str(m, "downloadURL"); e.iconURL = Json.str(m, "iconURL");
       e.bundleId = Json.str(m, "bundleId");
+      e.sourceURL = Json.str(m, "sourceURL");
       e.allowDowngrade = Json.bool(m, "allowDowngrade");
       e.sizeBytes = Json.lng(m, "sizeBytes");
+      String rawType = Json.str(m, "type").trim().toLowerCase(Locale.US);
+      if (rawType.isEmpty() || rawType.equals("app")) e.type = "app";
+      else if (rawType.equals("model")) e.type = "model";
+      else throw new IOException(
+          "Refusing catalogue entry with unknown type \"" + rawType
+          + "\": " + e.id);
+      if (e.isModel()) {
+        e.modelFile = Json.str(m, "modelFile").trim();
+        e.ollamaTag = Json.str(m, "ollamaTag").trim(); // null -> ""
+        e.cluster = Json.bool(m, "cluster");
+        if (e.category.trim().isEmpty()) e.category = "Local LLMs";
+        // modelFile, when carried, must be a plain filename: it
+        // names a file inside the models directory, never a path.
+        if (!e.modelFile.isEmpty()
+            && (e.modelFile.contains("/") || e.modelFile.contains("\\")
+                || e.modelFile.equals(".") || e.modelFile.equals("..")
+                || e.modelFile.endsWith(".part")))
+          throw new IOException(
+              "Refusing model entry with unsafe modelFile: " + e.id);
+      }
       if (e.id.isEmpty() || !e.sha256.matches("[0-9a-f]{64}") || e.sizeBytes <= 0
           || !e.downloadURL.startsWith("https://"))
         throw new IOException("Refusing unpinned or invalid catalogue entry: " + e.id);
@@ -503,39 +599,56 @@ public final class JavaDistroClient {
     return out;
   }
 
-  enum InstallState { NOT_INSTALLED, DOWNLOADED, INSTALLED_APP }
+  enum InstallState { NOT_INSTALLED, DOWNLOADED, INSTALLED_APP, INSTALLED_MODEL }
 
   static final class InstallInfo {
     final InstallState state;
     final Path path; // verified artifact or .app bundle; null when absent
     /** Evidenced installed version, or "" when unknown. Never guessed. */
     final String installedVersion;
+    /**
+     * Evidenced update whose version comparison alone cannot say
+     * so: a model file matching the recorded install manifest
+     * (size + SHA-256) while the catalogue pin has moved, even at
+     * the same catalogue version string.
+     */
+    final boolean updateEvidenced;
     InstallInfo(InstallState state, Path path) { this(state, path, ""); }
     InstallInfo(InstallState state, Path path, String installedVersion) {
+      this(state, path, installedVersion, false);
+    }
+    InstallInfo(InstallState state, Path path, String installedVersion,
+        boolean updateEvidenced) {
       this.state = state; this.path = path;
       this.installedVersion = installedVersion == null ? "" : installedVersion;
+      this.updateEvidenced = updateEvidenced;
     }
     boolean present() { return state != InstallState.NOT_INSTALLED; }
     /** True only on evidence: installed version known and catalogue newer. */
     boolean updateAvailable(Entry e) {
-      if (!present() || installedVersion.isEmpty()) return false;
+      if (!present()) return false;
+      if (updateEvidenced) return true;
+      if (installedVersion.isEmpty()) return false;
       Integer c = compareVersions(e.version, installedVersion);
       return c != null && c > 0;
     }
     /** Present, but no comparable version evidence: stated unknown. */
     boolean versionUnknown(Entry e) {
-      return present() && (installedVersion.isEmpty()
-          || compareVersions(e.version, installedVersion) == null);
+      return present() && !updateEvidenced
+          && (installedVersion.isEmpty()
+              || compareVersions(e.version, installedVersion) == null);
     }
     /** Installed version evidenced equal to the catalogue version. */
     boolean current(Entry e) {
-      if (!present() || installedVersion.isEmpty()) return false;
+      if (!present() || updateEvidenced || installedVersion.isEmpty())
+        return false;
       Integer c = compareVersions(e.version, installedVersion);
       return c != null && c == 0;
     }
     /** Installed version evidenced newer than the catalogue. */
     boolean installedNewer(Entry e) {
-      if (!present() || installedVersion.isEmpty()) return false;
+      if (!present() || updateEvidenced || installedVersion.isEmpty())
+        return false;
       Integer c = compareVersions(e.version, installedVersion);
       return c != null && c < 0;
     }
@@ -606,6 +719,12 @@ public final class JavaDistroClient {
   static final String MANIFEST_NAME = ".javadistro-installed.properties";
 
   static InstallInfo detectInstalled(Entry e, Path downloadDir, List<Path> appDirs) {
+    return detectInstalled(e, downloadDir, appDirs, defaultModelsDir());
+  }
+
+  static InstallInfo detectInstalled(Entry e, Path downloadDir,
+      List<Path> appDirs, Path modelsDir) {
+    if (e.isModel()) return detectModel(e, downloadDir, modelsDir);
     List<Path> bundleDirs = new ArrayList<Path>(appDirs);
     bundleDirs.add(downloadDir);
     for (Path dir : bundleDirs) {
@@ -767,6 +886,87 @@ public final class JavaDistroClient {
     return v.matches("[A-Za-z0-9][A-Za-z0-9.+\\-]*") ? v : "";
   }
 
+  // ---------- local LLM models (1.4.0) ----------
+
+  /**
+   * Models directory: ~/Library/Application Support/JavaDistro/models
+   * (JAVADISTRO_MODELS_DIR overrides, for tests and rig checks).
+   * A model file installs here, never in /Applications.
+   */
+  static Path defaultModelsDir() {
+    String override = System.getenv("JAVADISTRO_MODELS_DIR");
+    if (override != null && !override.isEmpty()) return Paths.get(override);
+    return Paths.get(System.getProperty("user.home"), "Library",
+        "Application Support", "JavaDistro", "models");
+  }
+
+  /** Installed filename for a model: catalogue modelFile, else the
+   *  download filename. Always a plain filename. */
+  static String modelFileName(Entry e) {
+    String f = e.modelFile == null ? "" : e.modelFile.trim();
+    if (!f.isEmpty())
+      return f.replaceAll("[^A-Za-z0-9._+\\-]", "_");
+    String path = URI.create(e.downloadURL).getPath();
+    String last = path.substring(path.lastIndexOf('/') + 1);
+    try { last = URLDecoder.decode(last, "UTF-8"); } catch (Exception ignored) { }
+    if (last.isEmpty() || last.indexOf('.') < 0)
+      last = e.id + "-" + e.version + ".gguf";
+    return last.replaceAll("[^A-Za-z0-9._+\\-]", "_");
+  }
+
+  static Path modelPath(Entry e, Path modelsDir) {
+    return modelsDir.resolve(modelFileName(e));
+  }
+
+  /**
+   * Model installed state, evidenced by bytes, never by presence
+   * alone: the file at modelsDir/<modelFile> matching catalogue
+   * size + SHA-256 is installed current; a file matching the
+   * recorded install manifest (size + SHA-256) while the
+   * catalogue pin/version has moved is an evidenced Update; any
+   * other present file (size or hash mismatch, no manifest
+   * evidence) is version unknown, stated as such, Reinstall
+   * primary. A .part file is never installed. Absent is Install.
+   */
+  static InstallInfo detectModel(Entry e, Path downloadDir, Path modelsDir) {
+    Path target = modelPath(e, modelsDir);
+    Map<String, String> manifest = readManifest(downloadDir);
+    String mVersion = manifest.get(e.id + ".version");
+    String mPath = manifest.get(e.id + ".path");
+    long mSize = -1;
+    try { mSize = Long.parseLong(manifest.getOrDefault(e.id + ".sizeBytes", "-1")); }
+    catch (NumberFormatException ignored) { }
+    String mSha = manifest.getOrDefault(e.id + ".sha256", "");
+    boolean manifestPinKnown = mSize > 0 && mSha.matches("[0-9a-f]{64}");
+    try {
+      if (Files.isRegularFile(target)) {
+        if (Files.size(target) == e.sizeBytes
+            && sha256(target).equals(e.sha256))
+          return new InstallInfo(InstallState.INSTALLED_MODEL, target,
+              e.version);
+        if (manifestPinKnown && Files.size(target) == mSize
+            && sha256(target).equals(mSha)
+            && (mSize != e.sizeBytes || !mSha.equals(e.sha256)))
+          return new InstallInfo(InstallState.INSTALLED_MODEL, target,
+              mVersion == null ? "" : mVersion, true);
+        // Present but unevidenced: unknown, never dressed as current.
+        return new InstallInfo(InstallState.INSTALLED_MODEL, target, "");
+      }
+      // Catalogue modelFile moved: the recorded file still exists
+      // and matches its manifest pin, so this is an Update to the
+      // catalogue file, not an absent model.
+      if (mPath != null && manifestPinKnown) {
+        Path recorded = Paths.get(mPath);
+        if (Files.isRegularFile(recorded) && !recorded.equals(target)
+            && Files.size(recorded) == mSize
+            && sha256(recorded).equals(mSha))
+          return new InstallInfo(InstallState.INSTALLED_MODEL, recorded,
+              mVersion == null ? "" : mVersion, true);
+      }
+    } catch (IOException ignored) { /* unreadable: not evidenced installed */ }
+    return new InstallInfo(InstallState.NOT_INSTALLED, null);
+  }
+
   // ---------- install manifest ----------
 
   static Map<String, String> readManifest(Path downloadDir) {
@@ -788,6 +988,11 @@ public final class JavaDistroClient {
     Map<String, String> m = readManifest(downloadDir);
     m.put(e.id + ".version", e.version);
     m.put(e.id + ".path", installedPath.toString());
+    // Pin evidence: lets a later catalogue pin change read as an
+    // evidenced Update (models) instead of version unknown.
+    m.put(e.id + ".sizeBytes", String.valueOf(e.sizeBytes));
+    m.put(e.id + ".sha256", e.sha256);
+    if (e.isModel()) m.put(e.id + ".modelFile", modelFileName(e));
     StringBuilder b = new StringBuilder(
         "# JavaDistro install manifest — written after pin-verified installs\n");
     List<String> keys = new ArrayList<String>(m.keySet());
@@ -817,10 +1022,11 @@ public final class JavaDistroClient {
 
   // ---------- install to /Applications ----------
 
-  enum InstallKind { APP_BUNDLE, INSTALLER_PKG, PLAIN_FILE }
+  enum InstallKind { APP_BUNDLE, INSTALLER_PKG, PLAIN_FILE, MODEL_FILE }
 
   /** Where an artifact type installs. Plain files never enter /Applications. */
   static InstallKind installKindFor(Entry e) {
+    if (e.isModel()) return InstallKind.MODEL_FILE;
     String f = fileNameFor(e).toLowerCase(Locale.US);
     if (f.endsWith(".zip") || f.endsWith(".dmg") || f.endsWith(".app"))
       return InstallKind.APP_BUNDLE;
@@ -856,6 +1062,14 @@ public final class JavaDistroClient {
    */
   static InstallResult installArtifact(Entry e, Path artifact, Path applicationsDir,
       Path downloadDir) throws IOException {
+    return installArtifact(e, artifact, applicationsDir, downloadDir,
+        defaultModelsDir());
+  }
+
+  static InstallResult installArtifact(Entry e, Path artifact, Path applicationsDir,
+      Path downloadDir, Path modelsDir) throws IOException {
+    if (e.isModel())
+      return installModel(e, artifact, downloadDir, modelsDir);
     String f = artifact.getFileName().toString().toLowerCase(Locale.US);
     if (f.endsWith(".pkg")) {
       recordInstall(e, artifact, downloadDir);
@@ -977,6 +1191,46 @@ public final class JavaDistroClient {
     }
     recordInstall(e, dest, downloadDir);
     return new InstallResult(dest, "Installed to " + dest, false);
+  }
+
+  /**
+   * Install a pin-verified model file into the models directory.
+   * The artifact is re-verified by size + SHA-256 here, staged
+   * beside the target, verified again, then moved into place, so
+   * a partial or failed install never replaces or shadows an
+   * installed model. Never /Applications, no .app path.
+   */
+  static InstallResult installModel(Entry e, Path artifact, Path downloadDir,
+      Path modelsDir) throws IOException {
+    if (!Files.isRegularFile(artifact) || !verify(e, artifact))
+      throw new IOException("Refusing to install unverified model file for "
+          + e.id + ": " + artifact + " does not match the catalogue pin ("
+          + e.sizeBytes + " bytes, sha256 " + e.sha256 + ").");
+    Files.createDirectories(modelsDir);
+    checkFreeSpace(modelsDir, e.sizeBytes);
+    Path target = modelPath(e, modelsDir);
+    if (!artifact.toAbsolutePath().normalize()
+        .equals(target.toAbsolutePath().normalize())) {
+      Path staged = modelsDir.resolve(modelFileName(e) + ".part");
+      Files.copy(artifact, staged, StandardCopyOption.REPLACE_EXISTING);
+      try {
+        if (!verify(e, staged))
+          throw new IOException("Staged model file failed pin verification: "
+              + staged);
+        Files.move(staged, target, StandardCopyOption.REPLACE_EXISTING);
+      } finally {
+        Files.deleteIfExists(staged);
+      }
+    }
+    if (!verify(e, target))
+      throw new IOException("Installed model file failed pin verification: "
+          + target);
+    recordInstall(e, target, downloadDir);
+    return new InstallResult(target,
+        "Model installed to " + target + ". Launch runs it with Ollama"
+        + (e.isEmbedding() ? " (embedding model)" : "")
+        + "; without Ollama, Launch reveals the file and Ollama is "
+        + "required to run it.", false);
   }
 
   /**
@@ -1319,7 +1573,12 @@ public final class JavaDistroClient {
    */
   static InstallInfo resolveLaunch(Entry e, Path downloadDir, List<Path> appDirs)
       throws IOException {
-    InstallInfo info = detectInstalled(e, downloadDir, appDirs);
+    return resolveLaunch(e, downloadDir, appDirs, defaultModelsDir());
+  }
+
+  static InstallInfo resolveLaunch(Entry e, Path downloadDir, List<Path> appDirs,
+      Path modelsDir) throws IOException {
+    InstallInfo info = detectInstalled(e, downloadDir, appDirs, modelsDir);
     if (info.present() && info.path != null && Files.exists(info.path)) return info;
     String last = readManifest(downloadDir).get(e.id + ".path");
     throw new IOException(e.name + " is not installed"
@@ -1435,11 +1694,15 @@ public final class JavaDistroClient {
   static boolean secondaryLaunchVisible(Entry e, InstallInfo info) {
     if (info == null || !info.present()) return false;
     if (e.allowDowngrade && info.installedNewer(e)) return false;
+    // An unevidenced model file is never offered for launch: its
+    // bytes match neither the catalogue pin nor the manifest.
+    if (e.isModel() && info.versionUnknown(e)) return false;
     return info.updateAvailable(e) || info.versionUnknown(e);
   }
 
   /** Launch/Open wording for the installed artifact itself. */
   static String launchLabel(Entry e, InstallInfo info) {
+    if (e.isModel()) return "Launch";
     if (info != null && info.state == InstallState.INSTALLED_APP)
       return "Launch";
     String f = fileNameFor(e).toLowerCase(Locale.US);
@@ -1450,14 +1713,24 @@ public final class JavaDistroClient {
 
   /** Detail-pane status line: unknown/newer stated plainly. */
   static String detailStatusText(Entry e, InstallInfo info) {
-    if (info == null || !info.present()) return e.status;
+    if (info == null || !info.present())
+      return e.isModel()
+          ? e.status + " \u00b7 local LLM model"
+            + (e.isEmbedding() ? " (embedding)" : "")
+            + (e.cluster ? " \u00b7 cluster" : "")
+          : e.status;
+    if (e.isModel() && info.updateEvidenced
+        && e.version.equals(info.installedVersion))
+      return "installed " + info.installedVersion
+          + " \u00b7 catalogue model file changed \u00b7 update available";
     if (info.updateAvailable(e))
       return "installed " + info.installedVersion + " \u00b7 update " + e.version;
     if (info.versionUnknown(e))
       return "installed \u00b7 version unknown"
           + (info.installedVersion.isEmpty() ? ""
               : " (" + info.installedVersion + ")")
-          + " \u00b7 catalogue " + e.version;
+          + " \u00b7 catalogue " + e.version
+          + (e.isModel() ? " \u00b7 file does not match the catalogue pin" : "");
     if (info.installedNewer(e))
       return "installed " + info.installedVersion
           + " \u00b7 newer than catalogue " + e.version
@@ -1475,12 +1748,15 @@ public final class JavaDistroClient {
       return e.allowDowngrade
           ? "installed newer \u00b7 Install " + e.version
           : "installed \u00b7 newer than catalogue";
-    return "installed \u00b7 " + e.status;
+    return "installed \u00b7 " + e.status
+        + (e.isModel() && e.isEmbedding() ? " \u00b7 embedding" : "")
+        + (e.isModel() && e.cluster ? " \u00b7 cluster" : "");
   }
 
   // ---------- download + pin ----------
 
   static String fileNameFor(Entry e) {
+    if (e.isModel()) return modelFileName(e);
     String path = URI.create(e.downloadURL).getPath();
     String last = path.substring(path.lastIndexOf('/') + 1);
     try { last = URLDecoder.decode(last, "UTF-8"); } catch (Exception ignored) { }
@@ -1557,6 +1833,168 @@ public final class JavaDistroClient {
     return String.format(Locale.US, "%.2f GB", bytes / 1073741824.0);
   }
 
+  // ---------- Ollama launch (models) ----------
+
+  /** Ollama binary candidates, in order. */
+  static List<Path> ollamaCandidates() {
+    List<Path> out = new ArrayList<Path>();
+    out.add(Paths.get("/usr/local/bin/ollama"));
+    out.add(Paths.get("/opt/homebrew/bin/ollama"));
+    out.add(Paths.get("/Applications/Ollama.app/Contents/Resources/ollama"));
+    return out;
+  }
+
+  /** First executable Ollama binary among candidates, or null. */
+  static Path findOllama(List<Path> candidates) {
+    for (Path c : candidates)
+      if (Files.isRegularFile(c) && Files.isExecutable(c)) return c;
+    return null;
+  }
+
+  /** Ollama present: a binary candidate, or the app bundle. */
+  static boolean ollamaPresent(List<Path> candidates, Path ollamaApp) {
+    return findOllama(candidates) != null
+        || (ollamaApp != null && Files.isDirectory(ollamaApp));
+  }
+
+  /** Local Ollama model name: the catalogue id, sanitized. The
+   *  downloaded file is what runs; ollamaTag stays reference. */
+  static String ollamaModelName(Entry e) {
+    String n = e.id.toLowerCase(Locale.US)
+        .replaceAll("[^a-z0-9._\\-]", "-");
+    return n.isEmpty() ? "javadistro-model" : n;
+  }
+
+  static String modelfileContent(Entry e, Path modelFile) {
+    return "FROM " + modelFile.toAbsolutePath() + "\n";
+  }
+
+  static String shellQuote(String s) {
+    return "'" + s.replace("'", "'\\''") + "'";
+  }
+
+  /**
+   * Terminal script that runs the downloaded file truthfully:
+   * ollama create <id> from a generated Modelfile whose FROM is
+   * the installed file, then ollama run <id>. An embedding model
+   * is stated as embedding and shown (ollama show) with the
+   * embeddings endpoint named — never chat-run, which Ollama
+   * refuses for embedding models. A create failure stops the
+   * script in the open Terminal; nothing claims a launch that
+   * cannot work.
+   */
+  static String modelLaunchScript(Entry e, Path modelFile, Path ollamaBin,
+      Path modelfile) {
+    String name = ollamaModelName(e);
+    StringBuilder b = new StringBuilder();
+    b.append("#!/bin/sh\nset -e\n");
+    b.append("echo ").append(shellQuote("JavaDistro: " + e.name + " "
+        + e.version + " from " + modelFile)).append("\n");
+    if (e.cluster)
+      b.append("echo ").append(shellQuote(
+          "Cluster model (catalogue cluster flag set).")).append("\n");
+    b.append(shellQuote(ollamaBin.toString())).append(" create ")
+     .append(shellQuote(name)).append(" -f ")
+     .append(shellQuote(modelfile.toString())).append("\n");
+    if (e.isEmbedding()) {
+      b.append("echo ").append(shellQuote(e.name
+          + " is an embedding model: it produces embeddings, it does "
+          + "not chat. Query it at http://localhost:11434/api/embed "
+          + "with model " + name + ".")).append("\n");
+      b.append(shellQuote(ollamaBin.toString())).append(" show ")
+       .append(shellQuote(name)).append("\n");
+    } else {
+      b.append(shellQuote(ollamaBin.toString())).append(" run ")
+       .append(shellQuote(name)).append("\n");
+    }
+    return b.toString();
+  }
+
+  /** macOS Terminal command for a launch script; empty elsewhere. */
+  static List<String> terminalCommand(Path script, String osName) {
+    List<String> cmd = new ArrayList<String>();
+    if (osName != null && osName.toLowerCase(Locale.US).contains("mac")) {
+      cmd.add("/usr/bin/osascript");
+      cmd.add("-e");
+      cmd.add("tell application \"Terminal\" to do script "
+          + "\"" + script.toString().replace("\\", "\\\\")
+              .replace("\"", "\\\"") + "\"");
+      cmd.add("-e");
+      cmd.add("tell application \"Terminal\" to activate");
+    }
+    return cmd;
+  }
+
+  /**
+   * Launch an installed model. With Ollama present, write the
+   * Modelfile + run script beside the models and open Terminal
+   * on it. Without Ollama (or if Terminal cannot be opened),
+   * reveal the downloaded file and state Ollama is required —
+   * never claim a launch that cannot work. Returns the status
+   * message.
+   */
+  static String launchModel(Entry e, InstallInfo info, Path modelsDir)
+      throws IOException {
+    return launchModel(e, info, modelsDir, ollamaCandidates(),
+        Paths.get("/Applications/Ollama.app"),
+        System.getProperty("os.name", ""));
+  }
+
+  static String launchModel(Entry e, InstallInfo info, Path modelsDir,
+      List<Path> candidates, Path ollamaApp, String osName)
+      throws IOException {
+    if (info == null || !info.present() || info.path == null
+        || !Files.isRegularFile(info.path))
+      throw new IOException(e.name + " is not installed. Refresh, then Install.");
+    Path bin = findOllama(candidates);
+    boolean present = ollamaPresent(candidates, ollamaApp);
+    if (bin == null) {
+      String note = present
+          ? "Ollama.app is present but no ollama binary was found at "
+            + "/usr/local/bin/ollama, /opt/homebrew/bin/ollama, or inside "
+            + "Ollama.app, so the model cannot be run from here. "
+          : "Ollama is required to run this model and was not found "
+            + "(/usr/local/bin/ollama, /opt/homebrew/bin/ollama, "
+            + "/Applications/Ollama.app). ";
+      String revealed;
+      try { revealed = revealInFinder(info.path); }
+      catch (IOException rex) { revealed = "Model file is at " + info.path; }
+      return note + revealed + " — install Ollama, then Launch again.";
+    }
+    Path aux = modelsDir.resolve(".javadistro");
+    Files.createDirectories(aux);
+    Path modelfile = aux.resolve(ollamaModelName(e) + ".Modelfile");
+    Files.write(modelfile,
+        modelfileContent(e, info.path).getBytes(StandardCharsets.UTF_8));
+    Path script = aux.resolve(ollamaModelName(e) + "-run.sh");
+    Files.write(script, modelLaunchScript(e, info.path, bin, modelfile)
+        .getBytes(StandardCharsets.UTF_8));
+    script.toFile().setExecutable(true);
+    List<String> cmd = terminalCommand(script, osName);
+    if (cmd.isEmpty())
+      return "Ollama found at " + bin + "; run script written to " + script
+          + " (Terminal launch is macOS-only). Model file: " + info.path;
+    Process proc = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+    proc.getInputStream().readAllBytes();
+    int rc;
+    try { rc = proc.waitFor(); }
+    catch (InterruptedException ie) {
+      Thread.currentThread().interrupt();
+      throw new IOException("Terminal launch interrupted for " + e.name);
+    }
+    if (rc != 0) {
+      String revealed;
+      try { revealed = revealInFinder(info.path); }
+      catch (IOException rex) { revealed = "Model file is at " + info.path; }
+      return "Could not open Terminal (osascript exit " + rc + "). "
+          + revealed + " — run " + script + " manually.";
+    }
+    return "Launch — Terminal: " + bin + " create " + ollamaModelName(e)
+        + " from " + info.path + ", then "
+        + (e.isEmbedding() ? "ollama show (embedding model)"
+                           : "ollama run " + ollamaModelName(e));
+  }
+
   static Path defaultDownloadDir() {
     return Paths.get(System.getProperty("user.home"), "Downloads", "JavaDistro");
   }
@@ -1604,13 +2042,18 @@ public final class JavaDistroClient {
           InstallInfo info = installs.get(e.id);
           System.out.println("  " + e.id + "\t" + e.name + "\t" + e.version + "\t"
               + human(e.sizeBytes) + "\tmacOS " + e.minMacOS + "+\t" + e.status
+              + (e.isModel() ? "\tmodel\t" + modelFileName(e)
+                  + (e.isEmbedding() ? "\tembedding" : "")
+                  + (e.cluster ? "\tcluster" : "")
+                  + (e.ollamaTag.isEmpty() ? "" : "\tollama:" + e.ollamaTag)
+                  : "")
               + (info.present() ? "\tinstalled"
                   + (info.versionUnknown(e) ? " version unknown"
                       : " " + info.installedVersion)
                   + (info.updateAvailable(e) ? "\tupdate available" : "") : ""));
         }
       }
-      System.out.println(entries.size() + " apps, "
+      System.out.println(entries.size() + " entries, "
           + updatesSummary(entries, installs));
       return 0;
     }
@@ -1621,7 +2064,12 @@ public final class JavaDistroClient {
     }
     if (cmd.equals("--get") && args.length > idx + 1) {
       Entry e = need(args[idx + 1]);
-      Path dir = args.length > idx + 2 ? Paths.get(args[idx + 2]) : defaultDownloadDir();
+      // A model downloads straight into the models directory
+      // (pin-verified before it lands); an explicit dir is the
+      // download staging dir and the model still installs to the
+      // models directory. Apps keep the downloads dir.
+      Path dir = args.length > idx + 2 ? Paths.get(args[idx + 2])
+          : e.isModel() ? defaultModelsDir() : defaultDownloadDir();
       final long[] lastPct = { -1 };
       Path got = download(e, dir, new Progress() {
         public void onProgress(long done, long total) {
@@ -1634,7 +2082,8 @@ public final class JavaDistroClient {
         }
       });
       System.out.println("\nPIN OK " + e.id + " -> " + got);
-      InstallResult result = installArtifact(e, got, defaultApplicationsDir(), dir);
+      InstallResult result = installArtifact(e, got, defaultApplicationsDir(),
+          e.isModel() ? defaultDownloadDir() : dir, defaultModelsDir());
       System.out.println((result.fellBack ? "INSTALL FALLBACK " : "INSTALLED ")
           + e.id + " -> " + result.installedPath);
       System.out.println(result.message);
@@ -1660,9 +2109,10 @@ public final class JavaDistroClient {
     System.out.println("JavaDistro " + VERSION + " — Detroit Automation Academy");
     System.out.println("  (no arguments)            open the client window");
     System.out.println("  --list                    list the catalogue (Available Updates first)");
-    System.out.println("  --updates                 list installed apps with a newer catalogue version");
+    System.out.println("  --updates                 list installed entries with a newer catalogue version");
     System.out.println("  --show <id>               show one entry");
-    System.out.println("  --get <id> [dir]          download, verify pin, install (apps to /Applications)");
+    System.out.println("  --get <id> [dir]          download, verify pin, install (apps to /Applications,");
+    System.out.println("                            models to ~/Library/Application Support/JavaDistro/models)");
     System.out.println("  --verify <id> <file>      verify a downloaded file against its pin");
     System.out.println("  --catalog <url> <cmd>     use another catalogue URL");
     System.out.println("  --version | --help");
@@ -1940,7 +2390,8 @@ public final class JavaDistroClient {
       launch.setVisible(secondaryLaunchVisible(e, info));
       launch.setEnabled(!isDownloading());
       openFolder.setText(info != null && info.present() && info.path != null
-          ? "Open Installed Location" : "Open Downloads Folder");
+          ? "Open Installed Location"
+          : e.isModel() ? "Open Models Folder" : "Open Downloads Folder");
     }
 
     void setPalette(Theme.Palette p) {
@@ -1990,8 +2441,8 @@ public final class JavaDistroClient {
     client.entries = sorted(sample);
     GuiView view = client.new GuiView("Auto");
     for (Object row : sidebarRows(client.entries)) view.model.addElement(row);
-    view.countLabel.setText(sample.size() + " of " + sample.size() + " apps");
-    view.catalogState.setText(sample.size() + " apps · catalogue loaded");
+    view.countLabel.setText(sample.size() + " of " + sample.size() + " entries");
+    view.catalogState.setText(sample.size() + " entries · catalogue loaded");
     view.status.setText("Ready. Every download is verified against its SHA-256 pin.");
     Entry sel = client.entries.get(selected);
     for (int i = 0; i < view.model.size(); i++)
@@ -2000,8 +2451,10 @@ public final class JavaDistroClient {
     // installedIds preview = pin-verified artifact, version evidenced
     // equal to the catalogue, so Launch/Open is the truthful primary.
     InstallInfo info = installedIds.contains(sel.id)
-        ? new InstallInfo(InstallState.DOWNLOADED,
-            defaultDownloadDir().resolve(fileNameFor(sel)), sel.version)
+        ? new InstallInfo(sel.isModel() ? InstallState.INSTALLED_MODEL
+              : InstallState.DOWNLOADED,
+            sel.isModel() ? modelPath(sel, defaultModelsDir())
+              : defaultDownloadDir().resolve(fileNameFor(sel)), sel.version)
         : new InstallInfo(InstallState.NOT_INSTALLED, null);
     view.showEntry(sel, info);
     if (info.present())
@@ -2022,8 +2475,8 @@ public final class JavaDistroClient {
     int unknown = unknownCount(client.entries, installs);
     String summary = updatesSummary(client.entries, installs);
     view.countLabel.setText(sample.size() + " of " + sample.size()
-        + " apps · " + summary);
-    view.catalogState.setText(sample.size() + " apps · " + summary);
+        + " entries · " + summary);
+    view.catalogState.setText(sample.size() + " entries · " + summary);
     view.catalogState.setOk(true);
     view.status.setText(updates > 0 || unknown > 0
         ? summary + ". Every download is verified against its SHA-256 pin."
@@ -2109,17 +2562,20 @@ public final class JavaDistroClient {
   /** Launch/Open with the target re-resolved now; stale links report plainly. */
   private void launchEntry(final Entry e, final GuiView view,
       final Runnable refreshInstalled) {
-    new SwingWorker<InstallInfo, Void>() {
-      protected InstallInfo doInBackground() throws Exception {
-        return resolveLaunch(e, defaultDownloadDir(), defaultAppDirs());
+    new SwingWorker<String, Void>() {
+      protected String doInBackground() throws Exception {
+        InstallInfo info = resolveLaunch(e, defaultDownloadDir(),
+            defaultAppDirs(), defaultModelsDir());
+        if (e.isModel())
+          return launchModel(e, info, defaultModelsDir());
+        if (Desktop.isDesktopSupported())
+          Desktop.getDesktop().open(info.path.toFile());
+        return launchLabel(e, info) + " — " + info.path;
       }
       protected void done() {
         try {
-          InstallInfo info = get();
-          if (Desktop.isDesktopSupported())
-            Desktop.getDesktop().open(info.path.toFile());
           view.status.setOk(true);
-          view.status.setText(launchLabel(e, info) + " — " + info.path);
+          view.status.setText(get());
         } catch (Exception ex) {
           view.status.setOk(false);
           view.status.setText(rootCause(ex));
@@ -2153,7 +2609,8 @@ public final class JavaDistroClient {
         Entry selected = selObj instanceof Entry ? (Entry) selObj : null;
         List<Entry> visible = new ArrayList<Entry>();
         for (Entry e : entries) {
-          String hay = (e.id + " " + e.name + " " + categoryOf(e) + " " + e.tagline)
+          String hay = (e.id + " " + e.name + " " + categoryOf(e) + " " + e.tagline
+              + " " + e.type + " " + e.modelFile + " " + e.ollamaTag)
               .toLowerCase(Locale.US);
           if (q.isEmpty() || hay.contains(q)) visible.add(e);
         }
@@ -2175,7 +2632,7 @@ public final class JavaDistroClient {
           }
         }
         view.countLabel.setText(visible.size() + " of " + entries.size()
-            + " apps · " + updatesSummary(entries, installState));
+            + " entries · " + updatesSummary(entries, installState));
       }
     };
 
@@ -2207,7 +2664,7 @@ public final class JavaDistroClient {
                 }
               view.rowRenderer.setInstalledIds(ids);
               view.rowRenderer.setUpdateInfo(updateInfo);
-              view.catalogState.setText(entries.size() + " apps · "
+              view.catalogState.setText(entries.size() + " entries · "
                   + updatesSummary(entries, installState));
               view.catalogState.setOk(true);
               applyFilter.run(); // rebuild Available Updates section
@@ -2235,7 +2692,7 @@ public final class JavaDistroClient {
               get();
               applyFilter.run();
               refreshInstalledRef[0].run();
-              view.catalogState.setText(entries.size() + " apps · catalogue loaded");
+              view.catalogState.setText(entries.size() + " entries · catalogue loaded");
               view.catalogState.setOk(true);
               view.status.setText("Ready. Every download is verified against its SHA-256 pin.");
             } catch (Exception ex) {
@@ -2309,14 +2766,19 @@ public final class JavaDistroClient {
             ? installState.get(((Entry) selObj).id) : null;
         // Re-resolve this entry's own bundle at click time, then
         // reveal it selected — never the bare parent folder.
+        Path fallbackDir = selObj instanceof Entry
+            && ((Entry) selObj).isModel()
+            ? defaultModelsDir() : defaultDownloadDir();
         if (selObj instanceof Entry) {
           try {
             info = resolveLaunch((Entry) selObj, defaultDownloadDir(),
-                defaultAppDirs());
-          } catch (IOException stale) { /* fall back to downloads */ }
+                defaultAppDirs(), defaultModelsDir());
+          } catch (IOException stale) { /* fall back to its folder */ }
         }
-        Path target = openLocationTarget(info, defaultDownloadDir());
-        if (target.equals(defaultDownloadDir()))
+        // This entry's own bundle/model file, revealed selected;
+        // the folder only when nothing is installed.
+        Path target = openLocationTarget(info, fallbackDir);
+        if (target.equals(fallbackDir))
           Files.createDirectories(target);
         String opened = revealInFinder(target);
         view.status.setOk(true);
@@ -2353,12 +2815,13 @@ public final class JavaDistroClient {
           + e.name + " " + e.version + "…");
       new SwingWorker<InstallResult, long[]>() {
         protected InstallResult doInBackground() throws Exception {
-          Path got = download(e, defaultDownloadDir(), new Progress() {
+          Path dir = e.isModel() ? defaultModelsDir() : defaultDownloadDir();
+          Path got = download(e, dir, new Progress() {
             public void onProgress(long done, long total) { publish(new long[] { done, total }); }
           });
           // pin verified inside download(); only now install
           return installArtifact(e, got, defaultApplicationsDir(),
-              defaultDownloadDir());
+              defaultDownloadDir(), defaultModelsDir());
         }
         protected void process(List<long[]> chunks) {
           long[] last = chunks.get(chunks.size() - 1);

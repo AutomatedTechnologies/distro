@@ -1,4 +1,4 @@
-# JavaDistro client 1.3.3 — Available Updates, installs to /Applications
+# JavaDistro client 1.4.0 — apps to /Applications, local LLMs to the models directory
 
 Detroit Automation Academy. The Java client for the restored catalogue
 at https://www.detroitautomationacademy.com/store/catalog.json
@@ -6,7 +6,7 @@ at https://www.detroitautomationacademy.com/store/catalog.json
 
 ## Run
 
-No Java installation required. 1.3.3 bundles a trimmed Java runtime
+No Java installation required. 1.4.0 bundles a trimmed Java runtime
 (Eclipse Temurin 17.0.8.1+1, jlink; GPL-2.0 with Classpath Exception,
 notices in `JavaDistro.app/Contents/runtime/legal/`).
 
@@ -17,6 +17,29 @@ notices in `JavaDistro.app/Contents/runtime/legal/`).
 
 Appearance: Auto follows macOS Dark Mode (including changes while
 running); Light and Dark override it. The choice persists.
+
+1.4.0 adds downloadable local LLMs: catalogue entries with
+`"type": "model"` in the Local LLMs category (`modelFile`,
+`ollamaTag`, `cluster`). A model installs its single file to
+`~/Library/Application Support/JavaDistro/models/<modelFile>` —
+never `/Applications` — verified by size and SHA-256 before it
+presents installed; a partial or failed download never presents
+installed. Launch runs the downloaded file through Ollama when
+present (`/usr/local/bin/ollama`, `/opt/homebrew/bin/ollama`, or
+`/Applications/Ollama.app`): Terminal opens on a generated script
+that creates the model from the downloaded file
+(`ollama create <id>` from a Modelfile whose `FROM` is the file)
+and then `ollama run <id>`. Embedding models are stated as
+embedding and shown with `ollama show`, never chat-run. Without
+Ollama, Launch reveals the downloaded file in Finder and states
+Ollama is required to run it. Launch state is truthful as for
+apps: absent is Install, a file matching the catalogue pin is
+Launch, a present file matching neither the catalogue pin nor
+the recorded install manifest is "version unknown" with
+Reinstall, and a catalogue pin/version change over a recorded
+install is Update. Open Installed Location reveals that entry's
+own model file selected in Finder. Entries without a `type`
+(or `"type": "app"`) behave exactly as before.
 
 1.3.3 fixes install integrity: archive symlink entries (Electron framework links) are recreated as symlinks instead of regular text files, and every extracted file is verified by size and CRC-32 against the archive before the installed bundle is touched and again after copy; a mismatch stops the install with the prior bundle intact. Free space is checked before extraction. 1.3.2 added the allowDowngrade catalogue flag. A previous-version
 entry kept in parallel with a newer release of the same bundle
@@ -92,6 +115,7 @@ is; otherwise the button opens the downloads folder. Existing
     JavaDistro.app/Contents/MacOS/JavaDistro --updates
     JavaDistro.app/Contents/MacOS/JavaDistro --show gradle
     JavaDistro.app/Contents/MacOS/JavaDistro --get gradle [dir]
+    JavaDistro.app/Contents/MacOS/JavaDistro --get <model-id>   # models install to the models directory
     JavaDistro.app/Contents/MacOS/JavaDistro --verify gradle <file>
 
 Catalogue: Available Updates first, then categories A–Z in the
