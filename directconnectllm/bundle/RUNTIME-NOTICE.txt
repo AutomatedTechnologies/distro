@@ -1,0 +1,7 @@
+DirectConnectLLM 0.1.0 bundles a trimmed Java runtime built with
+jlink from Eclipse Temurin 17.0.8.1+1 (macOS x64), modules:
+java.base, java.datatransfer, java.xml, java.prefs, java.desktop,
+java.net.http, jdk.crypto.ec.
+Temurin is distributed under GPL-2.0 with the Classpath Exception;
+license texts are in Contents/runtime/legal/. No system Java is
+required or used. Source for the runtime: adoptium.net.

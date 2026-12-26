@@ -1,0 +1,3 @@
+#!/bin/sh
+DIR="$(cd "$(dirname "$0")/.." && pwd)"
+exec "$DIR/runtime/bin/java" -Xdock:name=DirectConnectLLM -Xdock:icon="$DIR/Resources/DirectConnectLLM.icns" -Dapple.awt.application.appearance=system -Dapple.awt.application.name=DirectConnectLLM -jar "$DIR/Resources/DirectConnectLLM.jar" "$@"
