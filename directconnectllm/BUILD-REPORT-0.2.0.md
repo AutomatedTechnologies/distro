@@ -135,8 +135,8 @@ Stop are HTTP-native, and embedding models get a real
 
 ## Artifacts
 
-- `DirectConnectLLM-0.2.0.zip` — 43,528,060 bytes,
-  sha256 `b4f8f3cf28f425e1d241c87f0907229a5529ca4408b04f361a3dccd0b1220cae`
+- `DirectConnectLLM-0.2.0.zip` — 43,528,278 bytes,
+  sha256 `24f48978cb8893d1cc50002f7a879b6d45cca9db55e07fb0466dff05da764dd9`
   (app bundle with both llama-server variants, jar, source,
   tests, tools, renders, README, build/verify scripts,
   workflow; binaries ship once, inside the bundle).
@@ -147,6 +147,27 @@ Stop are HTTP-native, and embedding models get a real
   0185 sources, suite-asserted) + 6 gated. Version 0.2.0 in
   plist (both strings), manifest, About, notice, README,
   catalogue draft. Identity gates unchanged and passing.
+
+## macOS CI run 52062250545 failure — diagnosed and remedied
+
+First CI run (source commit `6eb97c9`) failed in 3 s at the
+identity gate: `publish_020.py`'s source-commit file list
+omitted `bundle/*` and `renders/*`, so CI assembled the stale
+0.1.0 `bundle/Info.plist` (0× `<string>0.2.0</string>`, 2×
+`0.1.0`) and 0.1.0 `RUNTIME-NOTICE.txt` (408 bytes) left in the
+repo, and `test "$(grep -c '<string>0.2.0</string>' …)" = 2`
+exited 1 silently. The shipped zip's bundle was correct 0.2.0
+throughout; the defect was the commit list, not the artifact.
+Remedy: `publish_020.py` now commits `bundle/*`, all 10
+`renders/*.png`, and all icons (46 files, was 29), asserts
+before committing that every `$SRC` input `verify-0.2.0.sh`
+reads is in the commit and that bundle identity is 0.2.0, and
+uses fresh state keys (`census0188-source2`/`-ci2`) so the bad
+commit is never reused. `verify-0.2.0.sh` identity failures now
+print a named `FAIL identity: …` line. Rebuilt
+deterministically: suite **802 pass, 0 fail**, jar unchanged,
+zip 43,528,278 bytes sha256 `24f48978…` (above). Not
+re-published here; next source commit + CI run is the proof.
 
 ## macOS CI (prepared, not run here)
 

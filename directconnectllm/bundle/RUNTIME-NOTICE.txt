@@ -1,7 +1,17 @@
-DirectConnectLLM 0.1.0 bundles a trimmed Java runtime built with
+DirectConnectLLM 0.2.0 bundles a trimmed Java runtime built with
 jlink from Eclipse Temurin 17.0.8.1+1 (macOS x64), modules:
 java.base, java.datatransfer, java.xml, java.prefs, java.desktop,
 java.net.http, jdk.crypto.ec.
 Temurin is distributed under GPL-2.0 with the Classpath Exception;
 license texts are in Contents/runtime/legal/. No system Java is
 required or used. Source for the runtime: adoptium.net.
+
+DirectConnectLLM 0.2.0 also bundles llama.cpp b13728
+llama-server (commit 3aac6b7107c80316abaf2920ec48f579485fca27),
+built from pinned source for macOS 10.15 x86_64 in avx2 and
+baseline CPU variants, in Contents/Resources/llama/. It runs
+downloaded GGUF model weights on this Mac; no Ollama or other
+runtime is required. llama.cpp is distributed under the MIT
+licence; the licence text and build provenance are in
+Contents/Resources/llama/LICENSE-llama.cpp and PROVENANCE.txt.
+Source: github.com/ggml-org/llama.cpp.

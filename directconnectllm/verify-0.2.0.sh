@@ -69,14 +69,24 @@ grep -q '<key>CFBundleExecutable</key><string>DirectConnectLLM</string>' "$APP/C
 grep -q '<key>CFBundleIdentifier</key><string>com.detroitautomationacademy.directconnectllm</string>' "$APP/Contents/Info.plist"
 grep -q '<key>CFBundleIconFile</key><string>DirectConnectLLM</string>' "$APP/Contents/Info.plist"
 grep -q '<key>LSMinimumSystemVersion</key><string>10.15</string>' "$APP/Contents/Info.plist"
-test "$(grep -c '<string>0.2.0</string>' "$APP/Contents/Info.plist")" = 2
+# Loud, not silent: CI run 52062250545 died here with no log line
+# because the source commit omitted bundle/* (stale 0.1.0 plist).
+PLIST_VER_COUNT="$(grep -c '<string>0.2.0</string>' "$APP/Contents/Info.plist" || true)"
+if [ "$PLIST_VER_COUNT" != 2 ]; then
+  echo "FAIL identity: Info.plist has $PLIST_VER_COUNT '<string>0.2.0</string>' (want 2) — committed bundle/Info.plist stale or missing from source commit"
+  grep -E 'CFBundleVersion|CFBundleShortVersionString' "$APP/Contents/Info.plist" || true
+  exit 1
+fi
 if grep -q '0.1.0' "$APP/Contents/Info.plist"; then echo "stale version in plist"; exit 1; fi
 if grep -q '17.0.8.1' "$APP/Contents/Info.plist"; then echo "runtime version in plist"; exit 1; fi
 if grep -q 'JavaDistro' "$APP/Contents/Info.plist"; then echo "JavaDistro identity in plist"; exit 1; fi
 grep -q -- '-Xdock:name=DirectConnectLLM' "$APP/Contents/MacOS/DirectConnectLLM"
 grep -q -- 'apple.awt.application.name=DirectConnectLLM' "$APP/Contents/MacOS/DirectConnectLLM"
-grep -q 'DirectConnectLLM 0.2.0 bundles' "$APP/Contents/Resources/RUNTIME-NOTICE.txt"
-grep -q 'llama.cpp b13728' "$APP/Contents/Resources/RUNTIME-NOTICE.txt"
+grep -q 'DirectConnectLLM 0.2.0 bundles' "$APP/Contents/Resources/RUNTIME-NOTICE.txt" || {
+  echo "FAIL identity: RUNTIME-NOTICE.txt does not name DirectConnectLLM 0.2.0 — committed bundle/RUNTIME-NOTICE.txt stale or missing from source commit"
+  head -3 "$APP/Contents/Resources/RUNTIME-NOTICE.txt"; exit 1; }
+grep -q 'llama.cpp b13728' "$APP/Contents/Resources/RUNTIME-NOTICE.txt" || {
+  echo "FAIL identity: RUNTIME-NOTICE.txt does not name llama.cpp b13728"; exit 1; }
 grep -q 'b13728' "$APP/Contents/Resources/llama/PROVENANCE.txt"
 grep -q 'MIT License' "$APP/Contents/Resources/llama/LICENSE-llama.cpp"
 test -x "$APP/Contents/Resources/llama/llama-server-avx2"
