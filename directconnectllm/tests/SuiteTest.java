@@ -202,6 +202,7 @@ public final class SuiteTest {
     try {
       downloadTests(cat, modelsDir, base);
       runtimeTests(cat, base);
+      bundledTests(cat, tmp, modelsDir);
       refreshTests(modelsJson, base);
       uiTests(modelsJson, modelsDir, base);
     } finally {
@@ -226,8 +227,9 @@ public final class SuiteTest {
         + "<string>DirectConnectLLM</string>"), "plist icon");
     check(plist.contains("<key>LSMinimumSystemVersion</key>"
         + "<string>10.15</string>"), "plist macOS 10.15 floor");
-    check(countOccurrences(plist, "<string>0.1.0</string>") == 2,
-        "both plist version strings 0.1.0");
+    check(countOccurrences(plist, "<string>0.2.0</string>") == 2,
+        "both plist version strings 0.2.0");
+    check(!plist.contains("0.1.0"), "no stale 0.1.0 in plist");
     check(!plist.contains("17.0.8.1"), "no runtime version in plist");
     check(!plist.contains("JavaDistro"), "no JavaDistro identity in plist");
     String launcher = new String(Files.readAllBytes(
@@ -245,8 +247,11 @@ public final class SuiteTest {
     String notice = new String(Files.readAllBytes(
         app.resolve("Contents/Resources/RUNTIME-NOTICE.txt")),
         StandardCharsets.UTF_8);
-    check(notice.contains("DirectConnectLLM 0.1.0"),
-        "D2 notice names DirectConnectLLM 0.1.0");
+    check(notice.contains("DirectConnectLLM 0.2.0"),
+        "D2 notice names DirectConnectLLM 0.2.0");
+    check(notice.contains("llama.cpp b13728"),
+        "notice names bundled llama.cpp pin");
+    check(notice.contains("MIT"), "notice names llama.cpp licence");
     check(!notice.contains("JavaDistro"),
         "D2 notice carries no stale base-bundle identity");
     check(notice.contains("Temurin 17.0.8.1+1"),
@@ -267,7 +272,7 @@ public final class SuiteTest {
           StandardCharsets.UTF_8);
       check(mf.contains("Implementation-Title: DirectConnectLLM"),
           "manifest title");
-      check(mf.contains("Implementation-Version: 0.1.0"), "manifest version");
+      check(mf.contains("Implementation-Version: 0.2.0"), "manifest version");
       check(!mf.contains("17.0.8.1"), "no runtime version in manifest");
       check(z.getEntry("models.json") != null, "jar embeds models.json");
       check(z.getEntry("icon-512.png") != null, "jar embeds icon");
@@ -275,25 +280,57 @@ public final class SuiteTest {
       check(Arrays.equals(embedded, Files.readAllBytes(modelsJson)),
           "jar models.json byte-equal to generated resource");
     }
+    // bundled llama-server binaries: Mach-O x86_64, minos
+    // <= 10.15, Catalina system libraries only (the 0.2.0
+    // remedy gate; official b13728 has no macOS x64 asset and
+    // its arm64 minos is 13.3, so these are source-built)
+    Path llamaDir = app.resolve("Contents/Resources/llama");
+    for (String variant : new String[]{"avx2", "baseline"}) {
+      Path bin = llamaDir.resolve("llama-server-" + variant);
+      check(Files.isRegularFile(bin), "bundled binary present " + variant);
+      check(Files.isExecutable(bin), "bundled binary executable " + variant);
+      if (Files.isRegularFile(bin)) {
+        check(Files.size(bin) > 1000000,
+            "bundled binary size " + variant + ": " + Files.size(bin));
+        machoChecks(bin, variant);
+      }
+    }
+    String provenance = new String(Files.readAllBytes(
+        llamaDir.resolve("PROVENANCE.txt")), StandardCharsets.UTF_8);
+    check(provenance.contains("b13728"), "provenance names llama.cpp pin");
+    check(provenance.contains(
+        "3aac6b7107c80316abaf2920ec48f579485fca27"),
+        "provenance names llama.cpp commit");
+    check(provenance.contains("10.15"), "provenance names deployment target");
+    String llamaLicense = new String(Files.readAllBytes(
+        llamaDir.resolve("LICENSE-llama.cpp")), StandardCharsets.UTF_8);
+    check(llamaLicense.contains("MIT License"),
+        "llama.cpp MIT licence shipped");
     section("identity", bp, bf);
 
     // ---------- renders ----------
     bp = pass; bf = fail;
-    String[] shots = {
-        "directconnectllm-light-list-detail-1180x760.png",
-        "directconnectllm-light-gated-1180x760.png",
-        "directconnectllm-light-chat-runtime-absent-1180x760.png",
-        "directconnectllm-dark-list-detail-1180x760.png",
-        "directconnectllm-dark-gated-1180x760.png",
-        "directconnectllm-dark-chat-runtime-absent-1180x760.png"};
-    for (String s : shots) {
-      Path f = renders.resolve(s);
+    String[][] shots = {
+        {"directconnectllm-light-list-detail-1180x760.png", "1180", "760"},
+        {"directconnectllm-light-gated-1180x760.png", "1180", "760"},
+        {"directconnectllm-light-chat-bundled-1180x760.png", "1180", "760"},
+        {"directconnectllm-light-chat-runtime-absent-1180x760.png", "1180", "760"},
+        {"directconnectllm-dark-list-detail-1180x760.png", "1180", "760"},
+        {"directconnectllm-dark-gated-1180x760.png", "1180", "760"},
+        {"directconnectllm-dark-chat-bundled-1180x760.png", "1180", "760"},
+        {"directconnectllm-dark-chat-runtime-absent-1180x760.png", "1180", "760"},
+        {"directconnectllm-light-list-detail-480x800.png", "480", "800"},
+        {"directconnectllm-light-chat-bundled-480x800.png", "480", "800"}};
+    for (String[] shot : shots) {
+      Path f = renders.resolve(shot[0]);
       check(Files.isRegularFile(f) && Files.size(f) > 5000,
-          "render exists " + s);
+          "render exists " + shot[0]);
       if (Files.isRegularFile(f)) {
         BufferedImage img = ImageIO.read(f.toFile());
-        check(img != null && img.getWidth() == 1180 && img.getHeight() == 760,
-            "render dimensions " + s);
+        check(img != null
+            && img.getWidth() == Integer.parseInt(shot[1])
+            && img.getHeight() == Integer.parseInt(shot[2]),
+            "render dimensions " + shot[0]);
       }
     }
     section("renders", bp, bf);
@@ -666,6 +703,39 @@ public final class SuiteTest {
     check(!p.chatNote.getText().contains("stay on this device"),
         "D5 chat copy: no on-this-device overclaim");
 
+    // 0.2.0 remedy: bundled route is the default, stated plainly
+    check(p.bundledRadio.isSelected() && !p.ollamaRadio.isSelected()
+        && !p.customRadio.isSelected(),
+        "bundled llama.cpp route selected by default");
+    check(p.runtimeStatus.getText().contains("Bundled llama.cpp")
+        && p.runtimeStatus.getText().contains("no Ollama needed"),
+        "initial status states bundled route: "
+            + p.runtimeStatus.getText());
+    check(p.chatNote.getText().contains("context")
+        && p.chatNote.getText().contains("2048"),
+        "chat copy states context cap");
+    check(!p.stopBtn.isEnabled(), "Stop disabled before generation");
+    String pinnedDetail = p.detailText(pinned);
+    check(pinnedDetail.contains("Runs with: bundled llama.cpp b13728")
+        && pinnedDetail.contains("no Ollama needed"),
+        "detail states bundled runtime route");
+    Model embModel = null;
+    for (Model m : cat.pinned)
+      if (m.id.equals("llm-nomic-embed-text")) embModel = m;
+    check(p.detailText(embModel).contains("--embedding"),
+        "embedding detail states --embedding, never chat");
+    // bundled send with nothing downloaded: exact refusal,
+    // input kept, nothing simulated (the Catalina defect state)
+    p.select(pinned);
+    p.chatInput.setText("hello bundled");
+    p.sendChat();
+    check(p.transcript.getText().contains("Nothing sent")
+        && p.transcript.getText().contains("not downloaded")
+        && p.transcript.getText().contains("No reply was simulated"),
+        "bundled send without download refuses exactly");
+    check(p.chatInput.getText().equals("hello bundled"),
+        "bundled refusal keeps the typed message");
+
     // D4: row/detail provenance for a pre-existing same-size file
     Model tm = testModel("ui-pre-existing.gguf", payload);
     Path tmPath = modelsDir.resolve("ui-pre-existing.gguf");
@@ -718,6 +788,437 @@ public final class SuiteTest {
     check(p.selected != null && cat.all().contains(p.selected),
         "D7 selection is a current catalogue model after refresh");
     section("ui remedy", bp, bf);
+  }
+
+  // ---------- bundled llama.cpp runtime (0.2.0 remedy) ----------
+
+  /** Fake llama-server: --version/--help, /health,
+   *  /v1/chat/completions SSE, /v1/embeddings. Behaviour is
+   *  driven by files next to the binary so the suite needs no
+   *  env hooks in production code:
+   *    fake-mode-<basename>.txt / fake-mode.txt: ok|exit3|sigill
+   *    fake-slow.txt: stream 50 tokens at 200ms (cancel test)
+   *  Every spawn/request is appended to fake-record.jsonl. */
+  static final String FAKE_LLAMA = String.join("\n",
+      "#!/usr/bin/env python3",
+      "import sys, os, json, time, signal",
+      "import socket",
+      "from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer",
+      "args = sys.argv[1:]",
+      "here = os.path.dirname(os.path.abspath(__file__))",
+      "base = os.path.basename(__file__)",
+      "def read(name):",
+      "    p = os.path.join(here, name)",
+      "    return open(p).read().strip() if os.path.exists(p) else ''",
+      "def rec(obj):",
+      "    with open(os.path.join(here, 'fake-record.jsonl'), 'a') as f:",
+      "        f.write(json.dumps(obj) + '\\n')",
+      "if '--version' in args:",
+      "    print('version: 1.2.0-dev (b13728)')",
+      "    print('built with fake compiler')",
+      "    sys.exit(0)",
+      "if '--help' in args or '-h' in args:",
+      "    print('usage: llama-server -m MODEL --host --port --embedding --load-mode')",
+      "    sys.exit(0)",
+      "rec({'argv': args, 'pid': os.getpid(), 'bin': base})",
+      "mode = read('fake-mode-' + base + '.txt') or read('fake-mode.txt') or 'ok'",
+      "if mode == 'exit3':",
+      "    print('fake llama-server: model file is corrupt (fake)', file=sys.stderr)",
+      "    sys.exit(3)",
+      "if mode == 'sigill':",
+      "    os.kill(os.getpid(), signal.SIGILL)",
+      "    time.sleep(5)",
+      "port = int(args[args.index('--port') + 1])",
+      "host = args[args.index('--host') + 1] if '--host' in args else '127.0.0.1'",
+      "print('fake llama-server listening on', host, port, flush=True)",
+      "class H(BaseHTTPRequestHandler):",
+      "    def log_message(self, *a): pass",
+      "    def reply(self, code, body, ctype='application/json'):",
+      "        self.send_response(code)",
+      "        self.send_header('Content-Type', ctype)",
+      "        self.send_header('Content-Length', str(len(body)))",
+      "        self.end_headers()",
+      "        self.wfile.write(body)",
+      "    def do_GET(self):",
+      "        if self.path == '/health':",
+      "            self.reply(200, b'{\"status\":\"ok\"}')",
+      "        elif self.path == '/v1/models':",
+      "            self.reply(200, b'{\"data\":[{\"id\":\"directconnectllm\"}]}')",
+      "        else:",
+      "            self.reply(404, b'{}')",
+      "    def do_POST(self):",
+      "        n = int(self.headers.get('Content-Length', 0))",
+      "        req = json.loads(self.rfile.read(n) or b'{}')",
+      "        rec({'path': self.path, 'req': req})",
+      "        if self.path == '/v1/embeddings':",
+      "            self.reply(200, json.dumps(",
+      "                {'data': [{'embedding': [0.1, 0.2, 0.3, 0.4]}]}).encode())",
+      "        elif self.path == '/v1/chat/completions':",
+      "            self.send_response(200)",
+      "            self.send_header('Content-Type', 'text/event-stream')",
+      "            self.end_headers()",
+      "            slow = os.path.exists(os.path.join(here, 'fake-slow.txt'))",
+      "            tokens = (['tok%d ' % i for i in range(50)] if slow",
+      "                      else ['Fake ', 'bundled ', 'reply.'])",
+      "            try:",
+      "                for t in tokens:",
+      "                    chunk = 'data: ' + json.dumps(",
+      "                        {'choices': [{'delta': {'content': t}}]}) + '\\n\\n'",
+      "                    self.wfile.write(chunk.encode())",
+      "                    self.wfile.flush()",
+      "                    if slow: time.sleep(0.2)",
+      "                self.wfile.write(b'data: [DONE]\\n\\n')",
+      "                self.wfile.flush()",
+      "            except (BrokenPipeError, ConnectionResetError):",
+      "                pass",
+      "        else:",
+      "            self.reply(404, b'{}')",
+      "class Server(ThreadingHTTPServer):",
+      "    address_family = socket.AF_INET6 if ':' in host else socket.AF_INET",
+      "Server((host, port), H).serve_forever()",
+      "");
+
+  static Path writeFake(Path dir, String name) throws IOException {
+    Files.createDirectories(dir);
+    Path fake = dir.resolve(name);
+    Files.write(fake, FAKE_LLAMA.getBytes(StandardCharsets.UTF_8));
+    fake.toFile().setExecutable(true);
+    return fake;
+  }
+
+  static List<Map<String, Object>> fakeRecord(Path dir) throws IOException {
+    List<Map<String, Object>> out = new ArrayList<Map<String, Object>>();
+    Path rec = dir.resolve("fake-record.jsonl");
+    if (!Files.isRegularFile(rec)) return out;
+    for (String line : Files.readAllLines(rec, StandardCharsets.UTF_8))
+      if (!line.trim().isEmpty())
+        out.add(Json.asObject(Json.parse(line)));
+    return out;
+  }
+
+  static long fakeSpawns(Path dir) throws IOException {
+    long n = 0;
+    for (Map<String, Object> r : fakeRecord(dir))
+      if (r.containsKey("argv")) n++;
+    return n;
+  }
+
+  static String lastArgv(Path dir) throws IOException {
+    String last = "";
+    for (Map<String, Object> r : fakeRecord(dir))
+      if (r.containsKey("argv")) last = String.valueOf(r.get("argv"));
+    return last;
+  }
+
+  static void bundledTests(Catalogue cat, Path tmp, Path modelsDir)
+      throws Exception {
+    int bp = pass, bf = fail;
+    // variant choice from sysctl feature strings
+    check(BundledRuntime.chooseVariant("BMI1 AVX2 BMI2", "FPU FMA F16C AVX")
+        .equals("avx2"), "variant avx2 when AVX2+BMI2+FMA+F16C");
+    check(BundledRuntime.chooseVariant("BMI1", "FPU AVX F16C")
+        .equals("baseline"), "variant baseline without AVX2 (Ivy Bridge)");
+    check(BundledRuntime.chooseVariant("AVX2 BMI2", "FPU AVX F16C")
+        .equals("baseline"), "variant baseline without FMA");
+    check(BundledRuntime.chooseVariant("", "").equals("baseline"),
+        "variant baseline on unknown CPU");
+    check(BundledRuntime.chooseVariant(null, null).equals("baseline"),
+        "variant baseline on null features");
+    // threads: physical-core estimate capped for a 4 GB Air
+    check(BundledRuntime.threadsFor(1) == 1, "threads 1 logical = 1");
+    check(BundledRuntime.threadsFor(2) == 2, "threads 2 logical = 2");
+    check(BundledRuntime.threadsFor(4) == 2, "threads dual-core HT = 2");
+    check(BundledRuntime.threadsFor(8) == 4, "threads 8 logical = 4");
+    check(BundledRuntime.threadsFor(16) == 4, "threads capped at 4");
+    // command construction: chat
+    Path bin = Paths.get("/bundle/llama/llama-server-avx2");
+    Path model = Paths.get("/models/qwen3-8b.gguf");
+    List<String> cmd = BundledRuntime.buildCommand(bin, model, 49152, 2,
+        false);
+    String joined = String.join(" ", cmd);
+    check(cmd.get(0).equals(bin.toString()), "command binary first");
+    check(joined.contains("-m /models/qwen3-8b.gguf"),
+        "command model path exact: " + joined);
+    check(joined.contains("--host 127.0.0.1"), "command localhost only");
+    check(joined.contains("--port 49152"), "command port");
+    check(joined.contains("-c 2048"), "command chat ctx cap 2048");
+    check(joined.contains("-t 2"), "command threads");
+    check(joined.contains("--load-mode mmap"), "command mmap");
+    check(joined.contains("--parallel 1"), "command single slot");
+    check(joined.contains("--no-webui"), "command no web UI");
+    check(joined.contains("--alias directconnectllm"), "command alias");
+    check(!joined.contains("--embedding"),
+        "chat command has no --embedding");
+    // command construction: embedding
+    List<String> ecmd = BundledRuntime.buildCommand(bin, model, 49152, 2,
+        true);
+    String ejoined = String.join(" ", ecmd);
+    check(ejoined.contains("--embedding"),
+        "embedding command carries --embedding");
+    check(ejoined.contains("-c 1024"), "embedding ctx cap 1024");
+    check(ejoined.contains("--pooling mean"),
+        "embedding command explicit mean pooling");
+    String gemmaCmd = String.join(" ", BundledRuntime.buildCommand(
+        bin, Paths.get("/models/embeddinggemma-latest.gguf"),
+        49152, 2, true));
+    check(gemmaCmd.contains("--pooling cls"),
+        "EmbeddingGemma command explicit cls pooling");
+    // history trim keeps the most recent within budget
+    List<RuntimeClient.Message> hist =
+        new ArrayList<RuntimeClient.Message>();
+    for (int i = 0; i < 20; i++)
+      hist.add(new RuntimeClient.Message("user",
+          "message-" + i + " " + "x".repeat(400)));
+    List<RuntimeClient.Message> trimmed =
+        BundledRuntime.trimHistory(hist, BundledRuntime.CHAT_CTX);
+    check(trimmed.size() < hist.size(), "trim drops old history");
+    check(trimmed.get(trimmed.size() - 1).content.startsWith("message-19"),
+        "trim keeps most recent message");
+
+    // fake binary end-to-end: no Ollama anywhere in this section
+    Path fakeDir = tmp.resolve("fake-llama");
+    Path fake = writeFake(fakeDir, "llama-server-fake");
+    Path gguf = modelsDir.resolve("fake-model.gguf");
+    Files.write(gguf, "GGUF-fake-weights".getBytes(StandardCharsets.UTF_8));
+    Model chatModel = null, embModel = null;
+    for (Model m : cat.pinned) {
+      if (m.id.equals("llm-qwen3")) chatModel = m;
+      if (m.id.equals("llm-nomic-embed-text")) embModel = m;
+    }
+    System.setProperty("directconnectllm.llamaServer", fake.toString());
+    // Sandbox IPv4 loopback blackholes Java sockets; the fake
+    // binds ::1 here. Production default stays 127.0.0.1
+    // (asserted in the command-construction checks above).
+    System.setProperty("directconnectllm.llamaHost", "::1");
+    try {
+      check(BundledRuntime.resolve("avx2").equals(fake),
+          "resolution honours explicit override");
+      check(BundledRuntime.versionLine(fake).contains("b13728"),
+          "version line from binary: " + BundledRuntime.versionLine(fake));
+      check(BundledRuntime.describe().contains("Bundled llama.cpp b13728"),
+          "describe states bundled pin");
+
+      BundledRuntime runtime = new BundledRuntime();
+      String base = runtime.ensure(gguf, false);
+      check(base.startsWith("http://[::1]:"),
+          "bundled server on localhost: " + base);
+      check(fakeSpawns(fakeDir) == 1, "one server spawn");
+      check(lastArgv(fakeDir).contains("fake-model.gguf"),
+          "spawn argv carries model file");
+      check(lastArgv(fakeDir).contains("mmap"),
+          "spawn argv carries mmap load mode");
+      check(!lastArgv(fakeDir).contains("--embedding"),
+          "chat spawn has no --embedding");
+      StringBuilder streamed = new StringBuilder();
+      String reply = RuntimeClient.send(chatModel, false, base, "",
+          BundledRuntime.ALIAS,
+          new ArrayList<RuntimeClient.Message>(), "hello",
+          streamed::append, null, 768);
+      check(reply.equals("Fake bundled reply."),
+          "bundled chat reply assembled: " + reply);
+      check(streamed.toString().equals(reply),
+          "bundled chat streamed tokens");
+      boolean sawMaxTokens = false, sawAlias = false;
+      for (Map<String, Object> r : fakeRecord(fakeDir)) {
+        if ("/v1/chat/completions".equals(r.get("path"))) {
+          Map<String, Object> req = Json.asObject(r.get("req"));
+          sawMaxTokens = req.get("max_tokens") instanceof Number
+              && ((Number) req.get("max_tokens")).intValue() == 768;
+          sawAlias = BundledRuntime.ALIAS.equals(req.get("model"));
+        }
+      }
+      check(sawAlias, "chat request uses bundled alias");
+      check(sawMaxTokens, "chat request caps reply at 768 tokens");
+      // resident reuse: same model, no respawn
+      String base2 = runtime.ensure(gguf, false);
+      check(base2.equals(base) && fakeSpawns(fakeDir) == 1,
+          "resident model reused, no reload per message");
+      // embedding: restart with --embedding, vector not chat
+      String ebase = runtime.ensure(gguf, true);
+      check(fakeSpawns(fakeDir) == 2, "embedding mode respawns server");
+      check(lastArgv(fakeDir).contains("--embedding"),
+          "embedding spawn carries --embedding");
+      String summary = RuntimeClient.send(embModel, false, ebase, "",
+          BundledRuntime.ALIAS,
+          new ArrayList<RuntimeClient.Message>(), "embed me", null);
+      check(summary.contains("4 dimensions"),
+          "bundled embedding summary: " + summary);
+      // back to chat for the cancel test
+      String cbase = runtime.ensure(gguf, false);
+      Files.write(fakeDir.resolve("fake-slow.txt"),
+          "1".getBytes(StandardCharsets.UTF_8));
+      final RuntimeClient.ChatHandle handle =
+          new RuntimeClient.ChatHandle();
+      final StringBuilder partial = new StringBuilder();
+      final String[] outcome = new String[1];
+      Thread t = new Thread(() -> {
+        try {
+          RuntimeClient.openAiChat(cbase, "", BundledRuntime.ALIAS,
+              Arrays.asList(new RuntimeClient.Message("user", "slow")),
+              tok -> { synchronized (partial) { partial.append(tok); } },
+              handle, 768);
+          outcome[0] = "completed";
+        } catch (RuntimeClient.Cancelled e) {
+          outcome[0] = "cancelled";
+        } catch (IOException e) {
+          outcome[0] = "error: " + e.getMessage();
+        }
+      });
+      long t0 = System.currentTimeMillis();
+      t.start();
+      Thread.sleep(900);
+      handle.cancel();
+      t.join(5000);
+      long elapsed = System.currentTimeMillis() - t0;
+      check(!t.isAlive(), "cancel returns promptly");
+      check("cancelled".equals(outcome[0]),
+          "cancel raises Cancelled: " + outcome[0]);
+      synchronized (partial) {
+        check(partial.length() > 0,
+            "cancel keeps partial tokens: " + partial);
+      }
+      check(elapsed < 4500, "cancel elapsed " + elapsed + "ms");
+      Files.delete(fakeDir.resolve("fake-slow.txt"));
+      // server survives a cancelled generation
+      String after = RuntimeClient.openAiChat(cbase, "",
+          BundledRuntime.ALIAS,
+          Arrays.asList(new RuntimeClient.Message("user", "again")),
+          null, null, 768);
+      check(after.equals("Fake bundled reply."),
+          "server healthy after cancel");
+      runtime.stop();
+      long spawnsBefore = fakeSpawns(fakeDir);
+      runtime.ensure(gguf, false);
+      check(fakeSpawns(fakeDir) == spawnsBefore + 1,
+          "stop then ensure respawns");
+      runtime.stop();
+
+      // missing model file: exact refusal
+      boolean threw = false;
+      try {
+        new BundledRuntime().ensure(
+            modelsDir.resolve("no-such-model.gguf"), false);
+      } catch (IOException e) {
+        threw = e.getMessage().contains("not downloaded");
+      }
+      check(threw, "missing model file refused exactly");
+
+      // broken binary: early exit surfaces exact log tail
+      Files.write(fakeDir.resolve("fake-mode.txt"),
+          "exit3".getBytes(StandardCharsets.UTF_8));
+      threw = false;
+      String msg = "";
+      try {
+        new BundledRuntime().ensure(gguf, false);
+      } catch (IOException e) {
+        threw = true;
+        msg = e.getMessage();
+      }
+      check(threw && msg.contains("exited 3")
+          && msg.contains("corrupt (fake)"),
+          "early exit exact error: " + msg);
+      Files.delete(fakeDir.resolve("fake-mode.txt"));
+    } finally {
+      System.clearProperty("directconnectllm.llamaServer");
+    }
+
+    // missing binary: exact runtime-absent error
+    System.setProperty("directconnectllm.llamaServer",
+        tmp.resolve("no-such-binary").toString());
+    try {
+      boolean threw = false;
+      String msg = "";
+      try { BundledRuntime.resolve("avx2"); }
+      catch (IOException e) { threw = true; msg = e.getMessage(); }
+      check(threw && msg.contains("does not exist")
+          && msg.contains("no-such-binary"),
+          "missing binary exact error: " + msg);
+      check(BundledRuntime.describe()
+          .startsWith("Bundled runtime unavailable"),
+          "describe states unavailable exactly");
+    } finally {
+      System.clearProperty("directconnectllm.llamaServer");
+    }
+
+    // SIGILL fallback: avx2 fake dies on signal, baseline serves
+    Path variantDir = tmp.resolve("variant-llama");
+    writeFake(variantDir, "llama-server-avx2");
+    writeFake(variantDir, "llama-server-baseline");
+    Files.write(variantDir.resolve("fake-mode-llama-server-avx2.txt"),
+        "sigill".getBytes(StandardCharsets.UTF_8));
+    System.setProperty("directconnectllm.llamaDir", variantDir.toString());
+    System.setProperty("directconnectllm.llamaVariant", "avx2");
+    try {
+      BundledRuntime runtime = new BundledRuntime();
+      String base = runtime.ensure(gguf, false);
+      check(base.startsWith("http://[::1]:"),
+          "SIGILL fallback server up: " + base);
+      check("baseline".equals(runtime.variantUsed()),
+          "SIGILL fallback used baseline variant");
+      check(fakeSpawns(variantDir) == 2,
+          "SIGILL fallback tried avx2 then baseline");
+      String reply = RuntimeClient.openAiChat(base, "",
+          BundledRuntime.ALIAS,
+          Arrays.asList(new RuntimeClient.Message("user", "hi")),
+          null, null, 768);
+      check(reply.equals("Fake bundled reply."),
+          "SIGILL fallback chat works");
+      runtime.stop();
+    } finally {
+      System.clearProperty("directconnectllm.llamaDir");
+      System.clearProperty("directconnectllm.llamaVariant");
+      System.clearProperty("directconnectllm.llamaHost");
+    }
+    section("bundled runtime", bp, bf);
+  }
+
+  /** Mach-O gate in-suite: x86_64, minos <= 10.15, linked
+   *  libraries are Catalina system libraries only. */
+  static void machoChecks(Path bin, String variant) throws IOException {
+    byte[] d = Files.readAllBytes(bin);
+    check(d.length > 32 && u32(d, 0) == 0xFEEDFACFL,
+        variant + " is 64-bit Mach-O");
+    if (d.length <= 32) return;
+    check(u32(d, 4) == 0x01000007L, variant + " arch x86_64");
+    long ncmds = u32(d, 16);
+    int off = 32;
+    long[] minos = null;
+    List<String> libs = new ArrayList<String>();
+    for (long i = 0; i < ncmds && off + 8 <= d.length; i++) {
+      long cmd = u32(d, off);
+      long size = u32(d, off + 4);
+      if (cmd == 0x32L || cmd == 0x24L) {
+        long raw = u32(d, off + (cmd == 0x32L ? 12 : 8));
+        minos = new long[]{(raw >> 16) & 0xFFFF, (raw >> 8) & 0xFF,
+            raw & 0xFF};
+      } else if (cmd == 0x0CL || cmd == 0x80000018L || cmd == 0x1FL
+          || cmd == 0x80000023L) {
+        int nameOff = (int) u32(d, off + 8);
+        int end = off + nameOff;
+        while (end < off + size && d[end] != 0) end++;
+        libs.add(new String(d, off + nameOff,
+            end - (off + nameOff), StandardCharsets.UTF_8));
+      }
+      if (size <= 0) break;
+      off += (int) size;
+    }
+    check(minos != null, variant + " carries minimum-OS load command");
+    if (minos != null)
+      check(minos[0] < 10 || (minos[0] == 10 && minos[1] <= 15),
+          variant + " minos " + minos[0] + "." + minos[1] + "."
+              + minos[2] + " <= 10.15");
+    check(!libs.isEmpty(), variant + " linked libraries parsed: " + libs);
+    for (String lib : libs)
+      check(lib.startsWith("/usr/lib/libSystem")
+          || lib.startsWith("/usr/lib/libc++")
+          || lib.startsWith("/usr/lib/libobjc")
+          || lib.startsWith("/System/Library/Frameworks/"),
+          variant + " links Catalina system library only: " + lib);
+  }
+
+  static long u32(byte[] d, int off) {
+    return (d[off] & 0xFFL) | ((d[off + 1] & 0xFFL) << 8)
+        | ((d[off + 2] & 0xFFL) << 16) | ((d[off + 3] & 0xFFL) << 24);
   }
 
   static String modelJson(String id, String name) {

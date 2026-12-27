@@ -1,9 +1,15 @@
 name: DirectConnectLLM verify
-# Executes the exact shipped DirectConnectLLM 0.1.0 jar bytes on
-# macOS before census publish: bundle identity, launcher
-# --version/--list/--show, 704-assertion gate suite, GUI launch
-# smoke. Intel runner: the bundled runtime is x86_64 (Temurin
-# 17.0.8.1+1 jlink), floor macOS 10.15.
+# Executes the exact shipped DirectConnectLLM 0.2.0 jar bytes
+# and bundled llama-server binaries on macOS before census
+# publish: bundle identity, Mach-O 10.15 gates, launcher
+# --version/--list/--show/--runtime-info, shipped binaries
+# --version/--help, tiny-GGUF inference smoke through the
+# shipped jar + binary, gate suite, from-source rebuild at
+# MACOSX_DEPLOYMENT_TARGET=10.15, GUI launch smoke. Intel
+# runner: the bundled runtimes are x86_64 (Temurin 17.0.8.1+1
+# jlink + llama.cpp b13728), floor macOS 10.15. No Catalina
+# runner exists; Catalina execution rests on the Mach-O minos
+# gate + rig read-back, stated in verify-0.2.0.sh.
 on:
   push:
     branches: [main]
@@ -14,12 +20,12 @@ on:
 jobs:
   verify:
     runs-on: macos-15-intel
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "21"
-      - name: Verify DirectConnectLLM 0.1.0 on macOS
-        run: sh directconnectllm/verify-0.1.0.sh
+      - name: Verify DirectConnectLLM 0.2.0 on macOS
+        run: sh directconnectllm/verify-0.2.0.sh

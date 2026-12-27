@@ -43,17 +43,21 @@ import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
 
 /**
- * DirectConnectLLM 0.1.0 — all 46 models selectable in one app:
+ * DirectConnectLLM 0.2.0 — all 46 models selectable in one app:
  * 40 pinned downloadable entries + 6 gated families (inspection
  * only). Direct download (resume + pin verification) into the
- * shared JavaDistro models directory; direct connect to a local
- * runtime (Ollama, or a user-entered OpenAI-compatible endpoint).
- * Local only: no telemetry, no cloud endpoints beyond vendor
- * download URLs, the Academy catalogue, and the entered local
- * endpoint. No simulated state: an absent runtime is stated.
+ * shared JavaDistro models directory, then the bundled
+ * llama.cpp runtime (llama-server b13728, macOS 10.15 x86_64)
+ * runs the downloaded GGUF itself — no Ollama required, which
+ * is the point on Catalina, where current Ollama does not run.
+ * Ollama and a user-entered OpenAI-compatible endpoint remain
+ * options. Local only: no telemetry, no cloud endpoints beyond
+ * vendor download URLs, the Academy catalogue, and the entered
+ * local endpoint. No simulated state: a missing/broken bundled
+ * binary is stated with its exact error.
  */
 public final class DirectConnectLLM {
-  static final String VERSION = "0.1.0";
+  static final String VERSION = "0.2.0";
   static final String NAME = "DirectConnectLLM";
 
   // ---------- theme ----------
@@ -107,16 +111,23 @@ public final class DirectConnectLLM {
     final JButton detailTabBtn = new JButton("Model detail");
     final JButton chatTabBtn = new JButton("Connect & chat");
     // chat
-    final JTextArea runtimeStatus = new JTextArea(2, 40);
-    final JRadioButton ollamaRadio = new JRadioButton("Ollama (localhost:11434)", true);
-    final JRadioButton customRadio = new JRadioButton("Custom local endpoint");
+    final JTextArea runtimeStatus = new JTextArea(3, 40);
+    final JRadioButton bundledRadio =
+        new JRadioButton("Bundled llama.cpp", true);
+    final JRadioButton ollamaRadio =
+        new JRadioButton("Ollama (localhost:11434)");
+    final JRadioButton customRadio = new JRadioButton("Custom endpoint");
+    final BundledRuntime bundled = new BundledRuntime();
+    volatile RuntimeClient.ChatHandle activeHandle;
     final JTextField customUrl = new JTextField("http://localhost:1234/v1");
     final JPasswordField apiKey = new JPasswordField();
     final JTextField runtimeModel = new JTextField();
-    final JTextArea chatNote = new JTextArea(2, 40);
+    final JTextArea chatNote = new JTextArea(4, 40);
     final JTextArea transcript = new JTextArea();
     final JTextField chatInput = new JTextField();
     final JButton sendBtn = new JButton("Send");
+    final JButton stopBtn = new JButton("Stop");
+    JPanel leftPanel;
     final List<RuntimeClient.Message> history =
         new ArrayList<RuntimeClient.Message>();
     Downloader activeDownload;
@@ -171,10 +182,12 @@ public final class DirectConnectLLM {
       wire();
       refreshList();
       if (!listModel.isEmpty()) list.setSelectedIndex(0);
-      setRuntimeAbsent("Runtime not checked yet. Use “Check Ollama” — "
-          + "on macOS Catalina current Ollama does not run, so an "
-          + "absent runtime is the expected state there; download "
-          + "and reveal still work.");
+      setRuntimeInfo("Bundled llama.cpp " + BundledRuntime.LLAMA_TAG
+          + " included: download a model, then Send runs the GGUF "
+          + "on this Mac — no Ollama needed (current Ollama does "
+          + "not run on Catalina). Context cap "
+          + BundledRuntime.CHAT_CTX + " tokens. Ollama and a "
+          + "custom endpoint remain options below.");
     }
 
     private JComboBox<String> combo(String[] items) {
@@ -236,8 +249,27 @@ public final class DirectConnectLLM {
       b.setFocusPainted(false);
     }
 
+    /** Narrow-window layout: the model list yields width so the
+     *  detail/chat pane stays usable (phone-width captures and
+     *  small windows). Desktop width keeps the 452px list. */
+    void adjustLayoutForWidth(int w) {
+      int leftW = Math.min(452, Math.max(210, (int) (w * 0.42)));
+      if (leftPanel != null)
+        leftPanel.setPreferredSize(new Dimension(leftW, 100));
+      list.setFixedCellWidth(Math.max(180, leftW - 24));
+      chatNote.setRows(w < 700 ? 12 : 4);
+      runtimeStatus.setRows(w < 700 ? 5 : 3);
+      if (w < 700)
+        headerCounts.setText(catalogue.all().size()
+            + " selectable · " + catalogue.pinned.size()
+            + " pinned · " + catalogue.gated.size() + " gated");
+      else
+        updateHeaderCounts();
+    }
+
     private JPanel leftColumn() {
       JPanel left = new JPanel(new BorderLayout(6, 6));
+      leftPanel = left;
       left.setBackground(pal.bg);
       left.setPreferredSize(new Dimension(452, 100));
       JPanel filters = new JPanel(new GridLayout(0, 2, 6, 6));
@@ -346,7 +378,7 @@ public final class DirectConnectLLM {
       progress.setStringPainted(true);
       progress.setVisible(false);
       south.add(progress, BorderLayout.NORTH);
-      JPanel btns = new JPanel(new GridLayout(2, 3, 6, 6));
+      JPanel btns = new JPanel(new GridLayout(0, 2, 6, 6));
       btns.setBackground(pal.surface);
       for (JButton b : new JButton[]{downloadBtn, cancelBtn, pullBtn,
           revealBtn, verifyBtn, deleteBtn}) {
@@ -376,19 +408,20 @@ public final class DirectConnectLLM {
       runtimeStatus.setWrapStyleWord(true);
       north.add(runtimeStatus);
       north.add(Box.createVerticalStrut(6));
-      JPanel radios = new JPanel(new GridLayout(1, 3, 6, 0));
+      JPanel radios = new JPanel(new GridLayout(0, 2, 6, 2));
       radios.setBackground(pal.surface);
       ButtonGroup g = new ButtonGroup();
-      g.add(ollamaRadio); g.add(customRadio);
-      for (JRadioButton r : new JRadioButton[]{ollamaRadio, customRadio}) {
+      g.add(bundledRadio); g.add(ollamaRadio); g.add(customRadio);
+      for (JRadioButton r : new JRadioButton[]{bundledRadio,
+          ollamaRadio, customRadio}) {
         r.setBackground(pal.surface);
         r.setForeground(pal.text);
         r.setFont(new Font("SansSerif", Font.PLAIN, 12));
         radios.add(r);
       }
-      JButton check = new JButton("Check Ollama");
+      JButton check = new JButton("Check runtime");
       styleButton(check);
-      check.addActionListener(e -> checkOllama());
+      check.addActionListener(e -> checkRuntime());
       radios.add(check);
       north.add(radios);
       JPanel fields = new JPanel(new GridLayout(0, 2, 6, 4));
@@ -404,16 +437,20 @@ public final class DirectConnectLLM {
             BorderFactory.createEmptyBorder(4, 7, 4, 7)));
       }
       fields.add(customUrl); fields.add(apiKey);
-      fields.add(label("Runtime model name (editable)", 11, true, pal.muted));
+      fields.add(label("Runtime model (Ollama/custom only)", 11, true, pal.muted));
       fields.add(label("", 11, false, pal.muted));
       fields.add(runtimeModel);
       fields.add(label("", 11, false, pal.muted));
       north.add(fields);
-      chatNote.setText("LM Studio / llama.cpp URL for the custom "
-          + "endpoint. API key never saved or logged. Embedding "
-          + "models use the embed endpoint. Conversations go only to "
-          + "the endpoint you entered (this device or your LAN), "
-          + "nowhere else.");
+      chatNote.setText("Bundled: the included llama.cpp runs the "
+          + "downloaded GGUF on this Mac (127.0.0.1 only, context "
+          + "cap " + BundledRuntime.CHAT_CTX + " tokens, mmap, "
+          + "model stays resident; Stop halts generation). "
+          + "Embedding models run with --embedding and return a "
+          + "vector, never chat. Custom: LM Studio / llama.cpp "
+          + "URL; API key never saved or logged. Conversations "
+          + "go only to the endpoint you entered (this device or "
+          + "your LAN), nowhere else.");
       chatNote.setFont(new Font("SansSerif", Font.PLAIN, 11));
       chatNote.setForeground(pal.muted);
       chatNote.setBackground(pal.surface);
@@ -440,8 +477,14 @@ public final class DirectConnectLLM {
           BorderFactory.createLineBorder(pal.border),
           BorderFactory.createEmptyBorder(6, 8, 6, 8)));
       styleButton(sendBtn);
+      styleButton(stopBtn);
+      stopBtn.setEnabled(false);
+      JPanel sendStop = new JPanel(new GridLayout(1, 2, 6, 0));
+      sendStop.setBackground(pal.surface);
+      sendStop.add(stopBtn);
+      sendStop.add(sendBtn);
       south.add(chatInput, BorderLayout.CENTER);
-      south.add(sendBtn, BorderLayout.EAST);
+      south.add(sendStop, BorderLayout.EAST);
       p.add(south, BorderLayout.SOUTH);
       return p;
     }
@@ -471,6 +514,10 @@ public final class DirectConnectLLM {
       verifyBtn.addActionListener(e -> verifySha());
       sendBtn.addActionListener(e -> sendChat());
       chatInput.addActionListener(e -> sendChat());
+      stopBtn.addActionListener(e -> {
+        RuntimeClient.ChatHandle h = activeHandle;
+        if (h != null) h.cancel();
+      });
     }
 
     void refreshList() {
@@ -543,8 +590,18 @@ public final class DirectConnectLLM {
       }
       Catalogue.InstallState st = Catalogue.installState(m, modelsDir);
       b.append("Role: ").append(m.role())
-       .append(m.isEmbedding() ? " (embed endpoint only, never chat)" : "")
+       .append(m.isEmbedding()
+           ? " (embedding only, never chat: bundled runtime "
+             + "starts with --embedding and returns a vector)"
+           : "")
        .append("\n");
+      b.append("Runs with: bundled llama.cpp ")
+       .append(BundledRuntime.LLAMA_TAG)
+       .append(" once downloaded (no Ollama needed); Ollama / "
+           + "custom endpoint optional. Bundled context cap ")
+       .append(m.isEmbedding() ? BundledRuntime.EMBED_CTX
+                               : BundledRuntime.CHAT_CTX)
+       .append(" tokens, mmap, threads by core count.\n");
       b.append("Size: ").append(Model.human(m.sizeBytes)).append(" (")
        .append(m.sizeBytes).append(" bytes)\n");
       b.append("Licence: ").append(m.license).append("\n");
@@ -652,6 +709,16 @@ public final class DirectConnectLLM {
       runtimeStatus.setForeground(pal.ok);
     }
 
+    void setRuntimeInfo(String s) {
+      runtimeStatus.setText(s);
+      runtimeStatus.setForeground(pal.text);
+    }
+
+    void setRuntimeError(String s) {
+      runtimeStatus.setText(s);
+      runtimeStatus.setForeground(pal.warn);
+    }
+
     private void refreshCatalogue() {
       setStatus("Refreshing catalogue from " + Catalogue.CATALOGUE_URL + " …");
       new SwingWorker<Catalogue.RefreshResult, Void>() {
@@ -750,7 +817,9 @@ public final class DirectConnectLLM {
             get();
             setStatus("Ollama pull complete: " + m.ollamaTag
                 + " (managed by Ollama, not a pin-verified file here).");
-            checkOllama();
+            setRuntimeOk("Ollama pull complete: " + m.ollamaTag
+                + ". Select the Ollama route to chat with it, or "
+                + "stay on the bundled route for downloaded files.");
           } catch (Exception e) {
             Throwable c = e.getCause() != null ? e.getCause() : e;
             setStatus("Ollama pull failed: " + c.getMessage()
@@ -831,15 +900,80 @@ public final class DirectConnectLLM {
       }.execute();
     }
 
-    void checkOllama() {
-      setRuntimeAbsent("Checking " + RuntimeClient.OLLAMA_BASE + " …");
-      new SwingWorker<List<String>, Void>() {
-        protected List<String> doInBackground() throws Exception {
+    /** Check the selected route and state the result plainly.
+     *  Bundled: binary resolves and answers --version, plus the
+     *  selected model's download state. Never simulated. */
+    void checkRuntime() {
+      if (bundledRadio.isSelected()) {
+        setRuntimeInfo("Checking bundled llama.cpp "
+            + BundledRuntime.LLAMA_TAG + " …");
+        final Model m = selected;
+        new SwingWorker<String, Void>() {
+          protected String doInBackground() {
+            return BundledRuntime.describe();
+          }
+          protected void done() {
+            try {
+              String d = get();
+              if (d.startsWith("Bundled runtime unavailable")) {
+                setRuntimeError(d);
+                return;
+              }
+              String extra = "";
+              if (m != null && !m.gated) {
+                Catalogue.InstallState st =
+                    Catalogue.installState(m, modelsDir);
+                extra = st == Catalogue.InstallState.DOWNLOADED
+                    ? " " + m.name + " is downloaded; Send runs "
+                      + m.modelFileName() + "."
+                    : " " + m.name + " is not downloaded yet; "
+                      + "download it, then Send runs it.";
+              }
+              setRuntimeOk(d + extra);
+            } catch (Exception e) {
+              setRuntimeError("Bundled runtime check failed: "
+                  + e.getMessage());
+            }
+          }
+        }.execute();
+        return;
+      }
+      if (customRadio.isSelected()) {
+        final String base = customUrl.getText().trim();
+        final String key = new String(apiKey.getPassword());
+        setRuntimeInfo("Checking custom endpoint " + base + " …");
+        new SwingWorker<java.util.List<String>, Void>() {
+          protected java.util.List<String> doInBackground()
+              throws Exception {
+            return RuntimeClient.openAiModels(base, key);
+          }
+          protected void done() {
+            try {
+              java.util.List<String> ids = get();
+              setRuntimeOk("Custom endpoint " + base + " lists "
+                  + ids.size() + " model(s)"
+                  + (ids.isEmpty() ? "." : ": " + String.join(", ", ids)));
+            } catch (Exception e) {
+              Throwable c = e.getCause() != null ? e.getCause() : e;
+              setRuntimeAbsent("Custom endpoint " + base
+                  + " did not answer (" + c.getMessage()
+                  + "). The bundled llama.cpp route needs no "
+                  + "endpoint. No chat is simulated.");
+            }
+          }
+        }.execute();
+        return;
+      }
+      setRuntimeInfo("Checking Ollama at "
+          + RuntimeClient.OLLAMA_BASE + " …");
+      new SwingWorker<java.util.List<String>, Void>() {
+        protected java.util.List<String> doInBackground()
+            throws Exception {
           return RuntimeClient.ollamaTags(RuntimeClient.OLLAMA_BASE);
         }
         protected void done() {
           try {
-            List<String> tags = get();
+            java.util.List<String> tags = get();
             setRuntimeOk("Ollama at " + RuntimeClient.OLLAMA_BASE
                 + " lists " + tags.size() + " model(s)"
                 + (tags.isEmpty() ? "." : ": " + String.join(", ", tags)));
@@ -847,9 +981,9 @@ public final class DirectConnectLLM {
             Throwable c = e.getCause() != null ? e.getCause() : e;
             setRuntimeAbsent("Ollama did not answer at "
                 + RuntimeClient.OLLAMA_BASE + " (" + c.getMessage()
-                + "). Current Ollama does not run on macOS Catalina; "
-                + "use a custom local endpoint on this Mac or LAN, "
-                + "or just download/reveal model files. No chat is "
+                + "). Current Ollama does not run on macOS "
+                + "Catalina; the bundled llama.cpp route runs "
+                + "downloaded models without it. No chat is "
                 + "simulated.");
           }
         }
@@ -870,32 +1004,83 @@ public final class DirectConnectLLM {
             + ". Choose a pinned model to chat.]\n");
         return;
       }
+      final boolean useBundled = bundledRadio.isSelected();
       final boolean useOllama = ollamaRadio.isSelected();
+      final boolean embed = m.isEmbedding();
+      final Path modelFile = m.installedPath(modelsDir);
+      if (useBundled) {
+        Catalogue.InstallState st = Catalogue.installState(m, modelsDir);
+        if (st != Catalogue.InstallState.DOWNLOADED) {
+          // Exact refusal, input kept: the bundled runtime runs
+          // the downloaded file, and there is no such file yet.
+          transcript.append("[Nothing sent: " + m.name
+              + " is not downloaded (state: "
+              + stateText(m, st) + "). Download it first; the "
+              + "bundled llama.cpp runtime then runs "
+              + modelFile + " on this Mac. No reply was "
+              + "simulated.]\n");
+          selectTab(1);
+          return;
+        }
+      }
       final String base = useOllama ? RuntimeClient.OLLAMA_BASE
           : customUrl.getText().trim();
       final String key = new String(apiKey.getPassword());
-      final String runtime = runtimeModel.getText().trim();
-      if (runtime.isEmpty()) {
+      final String runtime = useBundled ? BundledRuntime.ALIAS
+          : runtimeModel.getText().trim();
+      if (!useBundled && runtime.isEmpty()) {
         transcript.append("Set a runtime model name first.\n");
         return;
       }
       chatInput.setText("");
-      boolean embed = m != null && m.isEmbedding();
       transcript.append((embed ? "Embed input: " : "You: ") + text + "\n");
-      if (!embed) transcript.append(runtime + ": ");
+      if (!embed)
+        transcript.append((useBundled ? m.name : runtime) + ": ");
       sendBtn.setEnabled(false);
-      final List<RuntimeClient.Message> hist =
-          new ArrayList<RuntimeClient.Message>(history);
+      stopBtn.setEnabled(!embed);
+      final RuntimeClient.ChatHandle handle =
+          new RuntimeClient.ChatHandle();
+      activeHandle = handle;
+      final StringBuilder partial = new StringBuilder();
+      final java.util.List<RuntimeClient.Message> hist = useBundled
+          ? BundledRuntime.trimHistory(history, BundledRuntime.CHAT_CTX)
+          : new ArrayList<RuntimeClient.Message>(history);
       new SwingWorker<String, String>() {
         protected String doInBackground() throws Exception {
-          return RuntimeClient.send(m, useOllama, base, key, runtime,
-              hist, text, tok -> publish(tok));
+          String routeBase = base;
+          if (useBundled) {
+            SwingUtilities.invokeLater(() -> setRuntimeInfo(
+                "Loading " + m.modelFileName()
+                + " with bundled llama.cpp "
+                + BundledRuntime.LLAMA_TAG + " ("
+                + BundledRuntime.preferredVariant()
+                + ") … first load can take a minute on Catalina; "
+                + "the model then stays resident. Context cap "
+                + BundledRuntime.ctxFor(embed) + " tokens, mmap."));
+            routeBase = bundled.ensure(modelFile, embed);
+            final String rb = routeBase;
+            SwingUtilities.invokeLater(() -> setRuntimeOk(
+                "Bundled llama.cpp " + BundledRuntime.LLAMA_TAG
+                + " (" + bundled.variantUsed() + ") running "
+                + m.modelFileName() + " at " + rb
+                + ", context cap " + BundledRuntime.ctxFor(embed)
+                + " tokens. No Ollama involved."));
+          }
+          return RuntimeClient.send(m, useOllama, routeBase,
+              useBundled ? "" : key, runtime, hist, text,
+              tok -> publish(tok), handle,
+              useBundled && !embed ? 768 : 0);
         }
-        protected void process(List<String> chunks) {
-          for (String t : chunks) transcript.append(t);
+        protected void process(java.util.List<String> chunks) {
+          for (String t : chunks) {
+            transcript.append(t);
+            partial.append(t);
+          }
           transcript.setCaretPosition(transcript.getDocument().getLength());
         }
         protected void done() {
+          activeHandle = null;
+          stopBtn.setEnabled(false);
           // Re-enable only if the current selection is still
           // chat-capable (it may have changed to gated mid-send).
           sendBtn.setEnabled(selected != null && !selected.gated);
@@ -909,11 +1094,26 @@ public final class DirectConnectLLM {
             }
           } catch (Exception e) {
             Throwable c = e.getCause() != null ? e.getCause() : e;
-            transcript.append("\n[No reply — runtime error: "
-                + c.getMessage() + ". Nothing was simulated.]\n\n");
-            if (useOllama)
-              setRuntimeAbsent("Ollama did not answer at "
-                  + RuntimeClient.OLLAMA_BASE + " (" + c.getMessage() + ").");
+            if (c instanceof RuntimeClient.Cancelled) {
+              transcript.append("\n[Stopped. Partial reply kept "
+                  + "above; generation halted on the runtime.]\n\n");
+              if (!embed && partial.length() > 0) {
+                history.add(new RuntimeClient.Message("user", text));
+                history.add(new RuntimeClient.Message("assistant",
+                    partial.toString()));
+              }
+            } else {
+              transcript.append("\n[No reply — runtime error: "
+                  + c.getMessage() + ". Nothing was simulated.]\n\n");
+              if (useBundled)
+                setRuntimeError("Bundled runtime error: "
+                    + c.getMessage());
+              else if (useOllama)
+                setRuntimeAbsent("Ollama did not answer at "
+                    + RuntimeClient.OLLAMA_BASE + " ("
+                    + c.getMessage() + "). The bundled llama.cpp "
+                    + "route does not need Ollama.");
+            }
           }
           transcript.setCaretPosition(transcript.getDocument().getLength());
         }
@@ -951,6 +1151,57 @@ public final class DirectConnectLLM {
       System.err.println("no such model: " + args[1]);
       System.exit(2);
     }
+    if (args.length > 0 && args[0].equals("--runtime-info")) {
+      String d = BundledRuntime.describe();
+      System.out.println(d);
+      if (d.startsWith("Bundled runtime unavailable"))
+        System.exit(1);
+      return;
+    }
+    if (args.length > 2 && (args[0].equals("--bundled-chat")
+        || args[0].equals("--bundled-embed"))) {
+      // Headless end-to-end: shipped jar + bundled llama-server
+      // + a GGUF file. Used by macOS CI inference smoke and rig
+      // diagnosis. Streams tokens to stdout; exit 1 on error.
+      boolean embed = args[0].equals("--bundled-embed");
+      Path modelFile = Paths.get(args[1]);
+      StringBuilder prompt = new StringBuilder();
+      for (int i = 2; i < args.length; i++) {
+        if (i > 2) prompt.append(' ');
+        prompt.append(args[i]);
+      }
+      BundledRuntime runtime = new BundledRuntime();
+      try {
+        String base = runtime.ensure(modelFile, embed);
+        System.err.println("bundled llama.cpp "
+            + BundledRuntime.LLAMA_TAG + " (" + runtime.variantUsed()
+            + ") at " + base + " running " + modelFile);
+        if (embed) {
+          java.util.List<Double> v = RuntimeClient.openAiEmbed(
+              base, "", BundledRuntime.ALIAS, prompt.toString());
+          System.out.println(RuntimeClient.embedSummary(
+              modelFile.getFileName().toString(), v));
+        } else {
+          String reply = RuntimeClient.openAiChat(base, "",
+              BundledRuntime.ALIAS,
+              java.util.Collections.singletonList(
+                  new RuntimeClient.Message("user", prompt.toString())),
+              tok -> { System.out.print(tok); System.out.flush(); },
+              null, 256);
+          System.out.println();
+          if (reply.trim().isEmpty()) {
+            System.err.println("bundled chat returned an empty reply");
+            System.exit(1);
+          }
+        }
+      } catch (Exception e) {
+        System.err.println("bundled runtime error: " + e.getMessage());
+        System.exit(1);
+      } finally {
+        runtime.stop();
+      }
+      return;
+    }
     if (args.length > 1 && args[0].equals("--render")) {
       render(catalogue, modelsDir, Paths.get(args[1]));
       return;
@@ -963,7 +1214,16 @@ public final class DirectConnectLLM {
       AppPanel panel = new AppPanel(catalogue, modelsDir, dark);
       frame.setContentPane(panel);
       frame.setSize(1180, 760);
-      frame.setMinimumSize(new Dimension(900, 600));
+      frame.setMinimumSize(new Dimension(760, 560));
+      panel.addComponentListener(
+          new java.awt.event.ComponentAdapter() {
+            public void componentResized(
+                java.awt.event.ComponentEvent e) {
+              panel.adjustLayoutForWidth(panel.getWidth());
+            }
+          });
+      Runtime.getRuntime().addShutdownHook(
+          new Thread(() -> panel.bundled.stop()));
       try {
         java.net.URL icon = DirectConnectLLM.class.getResource("/icon-512.png");
         if (icon != null)
@@ -972,12 +1232,13 @@ public final class DirectConnectLLM {
       installAbout();
       frame.setLocationRelativeTo(null);
       frame.setVisible(true);
-      panel.checkOllama();
+      panel.checkRuntime();
     });
   }
 
-  /** About panel identity: DirectConnectLLM + 0.1.0, never the
-   *  bundled runtime's (AGENTS.md §13 app identity gate). */
+  /** About panel identity: DirectConnectLLM + 0.2.0, never the
+   *  bundled runtime's (AGENTS.md §13 app identity gate). The
+   *  bundled llama.cpp is named as a component, not identity. */
   private static void installAbout() {
     try {
       if (Desktop.isDesktopSupported()) {
@@ -986,7 +1247,9 @@ public final class DirectConnectLLM {
           d.setAboutHandler(e -> JOptionPane.showMessageDialog(null,
               NAME + " " + VERSION + "\n"
                   + "All local LLMs selectable in one app: direct "
-                  + "download, direct connect.\n"
+                  + "download, bundled llama.cpp "
+                  + BundledRuntime.LLAMA_TAG
+                  + " runs the GGUF.\n"
                   + "Detroit Automation Academy. Local only; "
                   + "no telemetry.",
               "About " + NAME, JOptionPane.INFORMATION_MESSAGE));
@@ -995,53 +1258,87 @@ public final class DirectConnectLLM {
     } catch (Exception ignored) { }
   }
 
-  /** Headless render captures: light+dark, list/detail, gated,
-   *  chat, runtime-absent. Used by the gate suite. */
+  /** Headless render captures: desktop 1180x760 light+dark
+   *  (list/detail, gated, chat bundled-ready, chat
+   *  runtime-absent) and phone-width 480x800 light
+   *  (list/detail, chat). Used by the gate suite; read back
+   *  visually before any publish. Transcript text in captures
+   *  is instruction copy, never a simulated conversation. */
   static void render(Catalogue catalogue, Path modelsDir, Path outDir)
       throws Exception {
     Files.createDirectories(outDir);
+    Model flagged = null;
+    for (Model m : catalogue.pinned)
+      if (m.id.equals("llm-codestral")) flagged = m;
     for (boolean dark : new boolean[]{false, true}) {
       String theme = dark ? "dark" : "light";
       AppPanel p = new AppPanel(catalogue, modelsDir, dark);
-      // 1: list + detail (first pinned model, licence-flagged one
-      //    preferred so the flag is visible in the capture)
-      Model flagged = null;
-      for (Model m : catalogue.pinned)
-        if (m.id.equals("llm-codestral")) flagged = m;
       if (flagged != null) {
         p.list.setSelectedValue(flagged, true);
         p.select(flagged);
       }
       p.selectTab(0);
-      capture(p, outDir.resolve("directconnectllm-" + theme
+      capture(p, 1180, 760, outDir.resolve("directconnectllm-" + theme
           + "-list-detail-1180x760.png"));
-      // 2: gated entry
       Model gated = catalogue.gated.get(0);
       p.list.setSelectedValue(gated, true);
       p.select(gated);
-      capture(p, outDir.resolve("directconnectllm-" + theme
+      capture(p, 1180, 760, outDir.resolve("directconnectllm-" + theme
           + "-gated-1180x760.png"));
-      // 3: chat + runtime-absent state
+      // chat: bundled route ready (the Catalina default state)
       if (flagged != null) { p.list.setSelectedValue(flagged, true); p.select(flagged); }
-      p.setRuntimeAbsent("Ollama did not answer at "
-          + RuntimeClient.OLLAMA_BASE
-          + " (connection refused). Current Ollama does not run on "
-          + "macOS Catalina; download and reveal still work. "
-          + "No chat is simulated.");
-      p.transcript.setText("No runtime connected, so there is no "
-          + "conversation to show. Connect Ollama or a custom local "
-          + "endpoint, then send a message.\n");
+      p.bundledRadio.setSelected(true);
+      p.setRuntimeOk("Bundled llama.cpp " + BundledRuntime.LLAMA_TAG
+          + " included. Download a model, then Send runs its GGUF "
+          + "on this Mac — no Ollama needed. Context cap "
+          + BundledRuntime.CHAT_CTX + " tokens.");
+      p.transcript.setText("Bundled route: download a model, then "
+          + "type a message and Send. The included llama.cpp runs "
+          + "the GGUF on this Mac; Stop halts generation.\n");
       p.selectTab(1);
-      capture(p, outDir.resolve("directconnectllm-" + theme
+      capture(p, 1180, 760, outDir.resolve("directconnectllm-" + theme
+          + "-chat-bundled-1180x760.png"));
+      // chat: bundled binary missing/broken — exact-error state,
+      // the only runtime-absent state the bundled route has
+      p.setRuntimeError("Bundled runtime unavailable: bundled "
+          + "llama-server (avx2) not found; searched "
+          + "[DirectConnectLLM.app/Contents/Resources/llama/"
+          + "llama-server-avx2]. The app bundle is incomplete — "
+          + "reinstall DirectConnectLLM. Ollama/custom endpoint "
+          + "remain available.");
+      p.transcript.setText("No bundled runtime, so there is no "
+          + "conversation to show. Reinstall the app, or use "
+          + "Ollama / a custom local endpoint.\n");
+      capture(p, 1180, 760, outDir.resolve("directconnectllm-" + theme
           + "-chat-runtime-absent-1180x760.png"));
     }
+    // phone-width captures (light): narrow-window layout
+    AppPanel phone = new AppPanel(catalogue, modelsDir, false);
+    if (flagged != null) {
+      phone.list.setSelectedValue(flagged, true);
+      phone.select(flagged);
+    }
+    phone.selectTab(0);
+    capture(phone, 480, 800, outDir.resolve(
+        "directconnectllm-light-list-detail-480x800.png"));
+    phone.bundledRadio.setSelected(true);
+    phone.setRuntimeOk("Bundled llama.cpp " + BundledRuntime.LLAMA_TAG
+        + " included. Download a model, then Send runs its GGUF "
+        + "on this Mac — no Ollama needed.");
+    phone.transcript.setText("Bundled route: download a model, "
+        + "then type a message and Send.\n");
+    phone.selectTab(1);
+    capture(phone, 480, 800, outDir.resolve(
+        "directconnectllm-light-chat-bundled-480x800.png"));
     System.out.println("renders written to " + outDir);
   }
 
-  private static void capture(AppPanel p, Path file) throws Exception {
-    p.setSize(1180, 760);
+  private static void capture(AppPanel p, int w, int h, Path file)
+      throws Exception {
+    p.adjustLayoutForWidth(w);
+    p.setSize(w, h);
     layoutAll(p);
-    BufferedImage img = new BufferedImage(1180, 760,
+    BufferedImage img = new BufferedImage(w, h,
         BufferedImage.TYPE_INT_RGB);
     Graphics2D g = img.createGraphics();
     p.paint(g);

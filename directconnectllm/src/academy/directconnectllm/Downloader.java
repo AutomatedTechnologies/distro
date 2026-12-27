@@ -64,7 +64,7 @@ final class Downloader {
     c.setConnectTimeout(20000);
     c.setReadTimeout(60000);
     c.setInstanceFollowRedirects(true);
-    c.setRequestProperty("User-Agent", "DirectConnectLLM/0.1.0");
+    c.setRequestProperty("User-Agent", "DirectConnectLLM/0.2.0");
     if (have > 0) c.setRequestProperty("Range", "bytes=" + have + "-");
     int code = c.getResponseCode();
     boolean append;

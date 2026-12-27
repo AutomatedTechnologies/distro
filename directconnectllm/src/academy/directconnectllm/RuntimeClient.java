@@ -13,7 +13,10 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Direct connect to a local runtime. Two dialects:
+ * Direct connect to a local runtime. Three routes:
+ *  - Bundled llama.cpp llama-server (BundledRuntime): runs the
+ *    downloaded GGUF itself on 127.0.0.1; OpenAI-compatible
+ *    dialect below. The default; no Ollama required.
  *  - Ollama native API at http://localhost:11434
  *    (/api/tags, /api/chat streaming NDJSON, /api/pull, /api/embed)
  *  - User-entered local OpenAI-compatible base URL (LM Studio,
@@ -29,6 +32,30 @@ final class RuntimeClient {
   interface TokenSink { void onToken(String token); }
   interface PullSink { void onPull(String status, long completed, long total); }
 
+  /** Generation stopped by the user (Stop button). Partial
+   *  tokens already delivered to the sink stay delivered. */
+  static final class Cancelled extends IOException {
+    Cancelled() { super("stopped by user"); }
+  }
+
+  /** Handle for cancelling an in-flight streaming chat:
+   *  disconnects the HTTP stream, which stops generation on
+   *  the server (bundled llama-server included). */
+  static final class ChatHandle {
+    private volatile HttpURLConnection conn;
+    private volatile boolean cancelled;
+    void attach(HttpURLConnection c) {
+      conn = c;
+      if (cancelled) c.disconnect();
+    }
+    public void cancel() {
+      cancelled = true;
+      HttpURLConnection c = conn;
+      if (c != null) c.disconnect();
+    }
+    boolean isCancelled() { return cancelled; }
+  }
+
   static final class Message {
     final String role, content;
     Message(String role, String content) { this.role = role; this.content = content; }
@@ -40,7 +67,7 @@ final class RuntimeClient {
     c.setRequestMethod(method);
     c.setConnectTimeout(3000);
     c.setReadTimeout(readTimeoutMs);
-    c.setRequestProperty("User-Agent", "DirectConnectLLM/0.1.0");
+    c.setRequestProperty("User-Agent", "DirectConnectLLM/0.2.0");
     if (apiKey != null && !apiKey.isEmpty())
       c.setRequestProperty("Authorization", "Bearer " + apiKey);
     return c;
@@ -123,15 +150,27 @@ final class RuntimeClient {
   /** Streaming chat; returns the full reply text. */
   static String ollamaChat(String base, String model, List<Message> msgs,
       TokenSink sink) throws IOException {
+    return ollamaChat(base, model, msgs, sink, null);
+  }
+
+  static String ollamaChat(String base, String model, List<Message> msgs,
+      TokenSink sink, ChatHandle handle) throws IOException {
     String json = "{\"model\":" + Json.quote(model)
         + ",\"stream\":true,\"messages\":" + messagesJson(msgs) + "}";
     HttpURLConnection c = open(trimBase(base) + "/api/chat", "POST", null, 0);
-    postJson(c, json);
+    if (handle != null) handle.attach(c);
+    try {
+      postJson(c, json);
+    } catch (IOException e) {
+      if (handle != null && handle.isCancelled()) throw new Cancelled();
+      throw e;
+    }
     StringBuilder full = new StringBuilder();
     try (BufferedReader r = new BufferedReader(new InputStreamReader(
         okStream(c, "Ollama /api/chat"), StandardCharsets.UTF_8))) {
       String line;
       while ((line = r.readLine()) != null) {
+        if (handle != null && handle.isCancelled()) throw new Cancelled();
         if (line.trim().isEmpty()) continue;
         Map<String, Object> o = Json.asObject(Json.parse(line));
         Object msg = o.get("message");
@@ -141,6 +180,10 @@ final class RuntimeClient {
         }
         if (Json.bool(o, "done")) break;
       }
+    } catch (IOException e) {
+      if (handle != null && handle.isCancelled()
+          && !(e instanceof Cancelled)) throw new Cancelled();
+      throw e;
     }
     return full.toString();
   }
@@ -193,17 +236,34 @@ final class RuntimeClient {
 
   static String openAiChat(String base, String apiKey, String model,
       List<Message> msgs, TokenSink sink) throws IOException {
+    return openAiChat(base, apiKey, model, msgs, sink, null, 0);
+  }
+
+  /** Streaming chat; maxTokens > 0 caps generation (bundled
+   *  runtime: reply budget inside the capped context). */
+  static String openAiChat(String base, String apiKey, String model,
+      List<Message> msgs, TokenSink sink, ChatHandle handle,
+      int maxTokens) throws IOException {
     String json = "{\"model\":" + Json.quote(model)
-        + ",\"stream\":true,\"messages\":" + messagesJson(msgs) + "}";
+        + ",\"stream\":true"
+        + (maxTokens > 0 ? ",\"max_tokens\":" + maxTokens : "")
+        + ",\"messages\":" + messagesJson(msgs) + "}";
     HttpURLConnection c = open(openAiRoot(base) + "/chat/completions",
         "POST", apiKey, 0);
-    postJson(c, json);
+    if (handle != null) handle.attach(c);
+    try {
+      postJson(c, json);
+    } catch (IOException e) {
+      if (handle != null && handle.isCancelled()) throw new Cancelled();
+      throw e;
+    }
     StringBuilder full = new StringBuilder();
     try (BufferedReader r = new BufferedReader(new InputStreamReader(
         okStream(c, "OpenAI-compatible /v1/chat/completions"),
         StandardCharsets.UTF_8))) {
       String line;
       while ((line = r.readLine()) != null) {
+        if (handle != null && handle.isCancelled()) throw new Cancelled();
         line = line.trim();
         if (!line.startsWith("data:")) continue;
         String data = line.substring(5).trim();
@@ -217,10 +277,37 @@ final class RuntimeClient {
         if (delta instanceof Map) {
           String tok = Json.str(Json.asObject(delta), "content");
           if (!tok.isEmpty()) { full.append(tok); if (sink != null) sink.onToken(tok); }
+          // Reasoning models stream reasoning_content separately;
+          // it is not the reply and is not shown as one.
         }
       }
+    } catch (IOException e) {
+      if (handle != null && handle.isCancelled()
+          && !(e instanceof Cancelled)) throw new Cancelled();
+      throw e;
     }
     return full.toString();
+  }
+
+  /** Model ids from GET /v1/models (custom endpoint check). */
+  static List<String> openAiModels(String base, String apiKey)
+      throws IOException {
+    HttpURLConnection c = open(openAiRoot(base) + "/models",
+        "GET", apiKey, 5000);
+    String text;
+    try (InputStream in = okStream(c, "OpenAI-compatible /v1/models")) {
+      text = new String(Catalogue.readAll(in), StandardCharsets.UTF_8);
+    }
+    Map<String, Object> root = Json.asObject(Json.parse(text));
+    List<String> ids = new ArrayList<String>();
+    Object data = root.get("data");
+    if (data instanceof List) {
+      for (Object o : Json.asArray(data)) {
+        String id = Json.str(Json.asObject(o), "id").trim();
+        if (!id.isEmpty()) ids.add(id);
+      }
+    }
+    return ids;
   }
 
   static List<Double> openAiEmbed(String base, String apiKey, String model,
@@ -251,24 +338,38 @@ final class RuntimeClient {
   static String send(Model m, boolean useOllama, String base, String apiKey,
       String runtimeModel, List<Message> history, String userText,
       TokenSink sink) throws IOException {
+    return send(m, useOllama, base, apiKey, runtimeModel, history,
+        userText, sink, null, 0);
+  }
+
+  static String send(Model m, boolean useOllama, String base, String apiKey,
+      String runtimeModel, List<Message> history, String userText,
+      TokenSink sink, ChatHandle handle, int maxTokens)
+      throws IOException {
     if (m != null && m.isEmbedding()) {
       List<Double> v = useOllama
           ? ollamaEmbed(base, runtimeModel, userText)
           : openAiEmbed(base, apiKey, runtimeModel, userText);
-      StringBuilder b = new StringBuilder();
-      b.append("Embedding from ").append(runtimeModel).append(": ")
-       .append(v.size()).append(" dimensions, first values [");
-      for (int i = 0; i < Math.min(6, v.size()); i++) {
-        if (i > 0) b.append(", ");
-        b.append(String.format(java.util.Locale.US, "%.5f", v.get(i)));
-      }
-      return b.append(", …]").toString();
+      return embedSummary(runtimeModel, v);
     }
     List<Message> msgs = new ArrayList<Message>(history);
     msgs.add(new Message("user", userText));
     return useOllama
-        ? ollamaChat(base, runtimeModel, msgs, sink)
-        : openAiChat(base, apiKey, runtimeModel, msgs, sink);
+        ? ollamaChat(base, runtimeModel, msgs, sink, handle)
+        : openAiChat(base, apiKey, runtimeModel, msgs, sink, handle,
+            maxTokens);
+  }
+
+  /** Embedding vector summary, shared by every route. */
+  static String embedSummary(String runtimeModel, List<Double> v) {
+    StringBuilder b = new StringBuilder();
+    b.append("Embedding from ").append(runtimeModel).append(": ")
+     .append(v.size()).append(" dimensions, first values [");
+    for (int i = 0; i < Math.min(6, v.size()); i++) {
+      if (i > 0) b.append(", ");
+      b.append(String.format(java.util.Locale.US, "%.5f", v.get(i)));
+    }
+    return b.append(", …]").toString();
   }
 
   private static List<Double> doubles(List<Object> a) {

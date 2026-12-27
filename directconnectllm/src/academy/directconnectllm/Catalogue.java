@@ -148,7 +148,7 @@ final class Catalogue {
     HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
     c.setConnectTimeout(timeoutMs);
     c.setReadTimeout(timeoutMs);
-    c.setRequestProperty("User-Agent", "DirectConnectLLM/0.1.0");
+    c.setRequestProperty("User-Agent", "DirectConnectLLM/0.2.0");
     int code = c.getResponseCode();
     if (code != 200) throw new java.io.IOException("HTTP " + code + " from " + url);
     try (InputStream in = c.getInputStream()) {
