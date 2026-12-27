@@ -62,7 +62,7 @@ import javax.swing.SwingWorker;
 import javax.swing.Timer;
 
 /**
- * JavaDistro client 1.4.0 — Detroit Automation Academy.
+ * JavaDistro client 1.4.1 — Detroit Automation Academy.
  *
  * GUI (no arguments) and CLI in one dependency-free JAR, Java 11+.
  * Fetches the restored catalogue, shows progress on the detail pane,
@@ -155,9 +155,29 @@ import javax.swing.Timer;
  * the file is revealed in Finder and Ollama is stated required.
  * Open Installed Location reveals that entry's own model file
  * selected, never the parent folder or a neighbour.
+ *
+ * 1.4.1: legacy model migration + no-archive-route guard + count
+ * semantics (operator-failure remedy, rig 2026-12-26: a pre-1.4.0
+ * client consumed the census-0185 catalogue, treated the TinyLlama
+ * model as an app, downloaded it to
+ * ~/Downloads/JavaDistro/llm-tinyllama-tinyllama_latest.bin, and
+ * Open handed that .bin to Archive Utility). On detect/refresh, a
+ * model absent from the models directory whose legacy download
+ * (the exact filename the old app fileNameFor derivation produced)
+ * matches the catalogue size + SHA-256 pin is copy-verified into
+ * ~/Library/Application Support/JavaDistro/models/<modelFile>,
+ * verified again at the final path, recorded in the manifest, and
+ * only then presents installed (the legacy file is then removed:
+ * a move). An unverified legacy file is never installed and never
+ * opened; that is stated in the detail pane. Hard guard: a model
+ * entry never reaches Desktop.open of its weights file or any OS
+ * file handler in any path (primary, secondary, open-location
+ * fallback) — Launch is Ollama when present, else reveal-selected
+ * in Finder with the runtime-absent statement. Header/footer/CLI
+ * counts state entries with the apps/models split.
  */
 public final class JavaDistroClient {
-  static final String VERSION = "1.4.0";
+  static final String VERSION = "1.4.1";
   static final String DEFAULT_CATALOG =
       "https://www.detroitautomationacademy.com/store/catalog.json";
   static final String FALLBACK_CATALOG =
@@ -453,6 +473,28 @@ public final class JavaDistroClient {
     return out;
   }
 
+  /**
+   * Count semantics (1.4.1): wherever a catalogue count is shown it
+   * states entries with the apps/models split, e.g.
+   * "65 entries \u00b7 25 apps \u00b7 40 models" — never a bare
+   * entry count that reads as an app count once models are in the
+   * catalogue.
+   */
+  static String countLabel(List<Entry> in) {
+    int models = 0;
+    for (Entry e : in) if (e.isModel()) models++;
+    int apps = in.size() - models;
+    return in.size() + (in.size() == 1 ? " entry" : " entries")
+        + " \u00b7 " + apps + (apps == 1 ? " app" : " apps")
+        + " \u00b7 " + models + (models == 1 ? " model" : " models");
+  }
+
+  /** Sidebar footer count: visible-of-total plus the split. */
+  static String countLabel(int visible, List<Entry> in) {
+    if (visible == in.size()) return countLabel(in);
+    return visible + " of " + countLabel(in);
+  }
+
   static final String UPDATES_HEADER = "Available Updates";
   static final String NO_UPDATES = "No updates available";
 
@@ -613,15 +655,26 @@ public final class JavaDistroClient {
      * the same catalogue version string.
      */
     final boolean updateEvidenced;
+    /**
+     * Stated detection note (1.4.1 legacy migration): a migrated
+     * legacy download, or an unverified legacy file that was not
+     * installed and never opened. "" when there is nothing to state.
+     */
+    final String note;
     InstallInfo(InstallState state, Path path) { this(state, path, ""); }
     InstallInfo(InstallState state, Path path, String installedVersion) {
       this(state, path, installedVersion, false);
     }
     InstallInfo(InstallState state, Path path, String installedVersion,
         boolean updateEvidenced) {
+      this(state, path, installedVersion, updateEvidenced, "");
+    }
+    InstallInfo(InstallState state, Path path, String installedVersion,
+        boolean updateEvidenced, String note) {
       this.state = state; this.path = path;
       this.installedVersion = installedVersion == null ? "" : installedVersion;
       this.updateEvidenced = updateEvidenced;
+      this.note = note == null ? "" : note;
     }
     boolean present() { return state != InstallState.NOT_INSTALLED; }
     /** True only on evidence: installed version known and catalogue newer. */
@@ -886,7 +939,7 @@ public final class JavaDistroClient {
     return v.matches("[A-Za-z0-9][A-Za-z0-9.+\\-]*") ? v : "";
   }
 
-  // ---------- local LLM models (1.4.0) ----------
+  // ---------- local LLM models (1.4.0; legacy migration 1.4.1) ----------
 
   /**
    * Models directory: ~/Library/Application Support/JavaDistro/models
@@ -926,7 +979,11 @@ public final class JavaDistroClient {
    * catalogue pin/version has moved is an evidenced Update; any
    * other present file (size or hash mismatch, no manifest
    * evidence) is version unknown, stated as such, Reinstall
-   * primary. A .part file is never installed. Absent is Install.
+   * primary. A .part file is never installed. Absent is Install —
+   * unless a legacy pre-1.4.0 download in the downloads dir
+   * pin-verifies, in which case it is migrated into the models
+   * directory first (see migrateLegacyModel); an unverified
+   * legacy file stays absent, stated, never opened.
    */
   static InstallInfo detectModel(Entry e, Path downloadDir, Path modelsDir) {
     Path target = modelPath(e, modelsDir);
@@ -952,6 +1009,12 @@ public final class JavaDistroClient {
         // Present but unevidenced: unknown, never dressed as current.
         return new InstallInfo(InstallState.INSTALLED_MODEL, target, "");
       }
+      // Absent at the models path: a legacy pre-1.4.0 download
+      // (model treated as an app, landed in the downloads dir)
+      // that pin-verifies migrates in and presents installed; an
+      // unverified one is stated and never installed or opened.
+      InstallInfo legacy = migrateLegacyModel(e, downloadDir, modelsDir, target);
+      if (legacy != null && legacy.present()) return legacy;
       // Catalogue modelFile moved: the recorded file still exists
       // and matches its manifest pin, so this is an Update to the
       // catalogue file, not an absent model.
@@ -961,10 +1024,118 @@ public final class JavaDistroClient {
             && Files.size(recorded) == mSize
             && sha256(recorded).equals(mSha))
           return new InstallInfo(InstallState.INSTALLED_MODEL, recorded,
-              mVersion == null ? "" : mVersion, true);
+              mVersion == null ? "" : mVersion, true,
+              legacy == null ? "" : legacy.note);
       }
+      if (legacy != null) return legacy;
     } catch (IOException ignored) { /* unreadable: not evidenced installed */ }
     return new InstallInfo(InstallState.NOT_INSTALLED, null);
+  }
+
+  /**
+   * The filename a pre-1.4.0 client gave this entry when it
+   * treated the model as an app: the old fileNameFor derivation
+   * exactly — download URL filename, else "<id>-<version>.bin"
+   * when that name is empty or carries no dot — then every
+   * character outside [A-Za-z0-9._+-] replaced with "_" (the
+   * colon in "tinyllama:latest" becomes "_", giving
+   * llm-tinyllama-tinyllama_latest.bin on the rig).
+   */
+  static String legacyModelFileName(Entry e) {
+    String last = "";
+    try {
+      String path = URI.create(e.downloadURL).getPath();
+      last = path.substring(path.lastIndexOf('/') + 1);
+      try { last = URLDecoder.decode(last, "UTF-8"); } catch (Exception ignored) { }
+    } catch (Exception ignored) { /* unparseable URL: id-version form below */ }
+    if (last.isEmpty() || last.indexOf('.') < 0)
+      last = e.id + "-" + e.version + ".bin";
+    return last.replaceAll("[^A-Za-z0-9._+\\-]", "_");
+  }
+
+  /** Legacy candidate filenames in the downloads dir, deduped. */
+  static List<String> legacyModelFileNames(Entry e) {
+    List<String> out = new ArrayList<String>();
+    out.add(legacyModelFileName(e));
+    String idVersion = (e.id + "-" + e.version + ".bin")
+        .replaceAll("[^A-Za-z0-9._+\\-]", "_");
+    if (!out.contains(idVersion)) out.add(idVersion);
+    return out;
+  }
+
+  /** Pin check with the artifact hash cache (legacy files are large). */
+  private static boolean verifyCached(Entry e, Path file) throws IOException {
+    if (!Files.isRegularFile(file) || Files.size(file) != e.sizeBytes)
+      return false;
+    String key = file + "|" + e.sizeBytes + "|"
+        + Files.getLastModifiedTime(file).toMillis() + "|" + e.sha256;
+    Boolean ok;
+    synchronized (PIN_CACHE) { ok = PIN_CACHE.get(key); }
+    if (ok == null) {
+      ok = sha256(file).equals(e.sha256);
+      synchronized (PIN_CACHE) { PIN_CACHE.put(key, ok); }
+    }
+    return ok;
+  }
+
+  /**
+   * Legacy migration (1.4.1), run from detectModel on every
+   * detect/refresh when the model file is absent at the models
+   * path. A legacy artifact in the downloads dir whose size +
+   * SHA-256 match the catalogue pin is copy-verified into the
+   * models directory (installModel: staged, verified, moved,
+   * verified at the final path, manifest recorded) and only then
+   * presents installed; the legacy file is removed after the
+   * verified copy lands, completing the move. A legacy file that
+   * does not match the pin is never installed and never opened —
+   * the returned absent info states that plainly. Returns null
+   * when no legacy artifact exists.
+   */
+  static InstallInfo migrateLegacyModel(Entry e, Path downloadDir,
+      Path modelsDir, Path target) {
+    String unverifiedNote = "";
+    for (String name : legacyModelFileNames(e)) {
+      Path legacy = downloadDir.resolve(name);
+      try {
+        if (!Files.isRegularFile(legacy)) continue;
+        if (legacy.toAbsolutePath().normalize()
+            .equals(target.toAbsolutePath().normalize())) continue;
+        if (!verifyCached(e, legacy)) {
+          if (unverifiedNote.isEmpty())
+            unverifiedNote = "legacy download at " + legacy + " ("
+                + Files.size(legacy) + " bytes) does not match the "
+                + "catalogue pin (" + e.sizeBytes + " bytes, sha256 "
+                + e.sha256 + ") \u2014 not installed, never opened; "
+                + "Install downloads a verified copy";
+          continue;
+        }
+        // Pin-verified: copy-verify into place, verify at the
+        // final path and record the manifest (installModel does
+        // all three) before presenting installed.
+        InstallResult result = installModel(e, legacy, downloadDir, modelsDir);
+        if (!verify(e, result.installedPath))
+          return new InstallInfo(InstallState.NOT_INSTALLED, null, "", false,
+              "legacy download at " + legacy + " matched the pin but "
+              + "the migrated file at " + result.installedPath
+              + " failed verification \u2014 not installed, never opened");
+        boolean moved;
+        try { moved = Files.deleteIfExists(legacy); }
+        catch (IOException del) { moved = false; }
+        return new InstallInfo(InstallState.INSTALLED_MODEL,
+            result.installedPath, e.version, false,
+            "migrated legacy download " + legacy + " to "
+            + result.installedPath + " (pin verified)"
+            + (moved ? "" : "; legacy copy left in place"));
+      } catch (IOException ex) {
+        return new InstallInfo(InstallState.NOT_INSTALLED, null, "", false,
+            "legacy download at " + legacy + " could not be migrated ("
+            + ex.getMessage() + ") \u2014 not installed, never opened");
+      }
+    }
+    if (!unverifiedNote.isEmpty())
+      return new InstallInfo(InstallState.NOT_INSTALLED, null, "", false,
+          unverifiedNote);
+    return null;
   }
 
   // ---------- install manifest ----------
@@ -1622,6 +1793,21 @@ public final class JavaDistroClient {
    * reveal fails / is unavailable. Plain directories (extracted
    * installs, downloads folder) open directly.
    */
+  /**
+   * The only path Desktop.open may ever receive for a reveal: a
+   * plain directory itself, otherwise the parent folder — never
+   * the file. A model weights file therefore cannot reach
+   * Desktop.open or any OS file handler through reveal/open-
+   * location fallbacks (1.4.1 hard guard; the rig defect handed
+   * a .bin weights file to Archive Utility).
+   */
+  static Path desktopFallbackTarget(Path target) {
+    boolean plainDir = Files.isDirectory(target)
+        && !target.toString().endsWith(".app");
+    return plainDir || target.getParent() == null
+        ? target : target.getParent();
+  }
+
   static String revealInFinder(Path target) throws IOException {
     boolean plainDir = Files.isDirectory(target)
         && !target.toString().endsWith(".app");
@@ -1635,8 +1821,7 @@ public final class JavaDistroClient {
           proc.getInputStream().readAllBytes();
           if (proc.waitFor() == 0) return "Opened " + target;
         } catch (Exception revealFailed) { /* stated fallback below */ }
-        Path parent = target.getParent() == null
-            ? target : target.getParent();
+        Path parent = desktopFallbackTarget(target);
         if (Desktop.isDesktopSupported()) {
           Desktop.getDesktop().open(parent.toFile());
           return "Reveal failed; opened " + parent
@@ -1648,8 +1833,7 @@ public final class JavaDistroClient {
     }
     if (!Desktop.isDesktopSupported())
       throw new IOException("Desktop not supported here; target is " + target);
-    Path open = plainDir || target.getParent() == null
-        ? target : target.getParent();
+    Path open = desktopFallbackTarget(target);
     Desktop.getDesktop().open(open.toFile());
     return "Opened " + open;
   }
@@ -1700,7 +1884,12 @@ public final class JavaDistroClient {
     return info.updateAvailable(e) || info.versionUnknown(e);
   }
 
-  /** Launch/Open wording for the installed artifact itself. */
+  /**
+   * Launch/Open wording for the installed artifact itself. A
+   * model is always "Launch" (Ollama, or reveal + runtime-absent
+   * stated), never "Open" — "Open" is the OS file-handler route
+   * that handed weights to Archive Utility (1.4.1 hard guard).
+   */
   static String launchLabel(Entry e, InstallInfo info) {
     if (e.isModel()) return "Launch";
     if (info != null && info.state == InstallState.INSTALLED_APP)
@@ -1711,8 +1900,15 @@ public final class JavaDistroClient {
     return "Open";
   }
 
-  /** Detail-pane status line: unknown/newer stated plainly. */
+  /** Detail-pane status line, with any detection note stated. */
   static String detailStatusText(Entry e, InstallInfo info) {
+    String base = detailStatusTextBase(e, info);
+    return info != null && !info.note.isEmpty()
+        ? base + " \u00b7 " + info.note : base;
+  }
+
+  /** Detail-pane status line: unknown/newer stated plainly. */
+  private static String detailStatusTextBase(Entry e, InstallInfo info) {
     if (info == null || !info.present())
       return e.isModel()
           ? e.status + " \u00b7 local LLM model"
@@ -1943,6 +2139,8 @@ public final class JavaDistroClient {
   static String launchModel(Entry e, InstallInfo info, Path modelsDir,
       List<Path> candidates, Path ollamaApp, String osName)
       throws IOException {
+    if (!e.isModel())
+      throw new IOException(e.name + " is not a model entry.");
     if (info == null || !info.present() || info.path == null
         || !Files.isRegularFile(info.path))
       throw new IOException(e.name + " is not installed. Refresh, then Install.");
@@ -2028,6 +2226,8 @@ public final class JavaDistroClient {
             + installs.get(e.id).installedVersion + " -> " + e.version);
       for (Entry e : entries) {
         InstallInfo info = installs.get(e.id);
+        if (info != null && !info.note.isEmpty())
+          System.out.println("  " + e.id + "\t" + e.name + "\t" + info.note);
         if (info != null && info.versionUnknown(e))
           System.out.println("  " + e.id + "\t" + e.name
               + "\tinstalled version unknown"
@@ -2053,7 +2253,7 @@ public final class JavaDistroClient {
                   + (info.updateAvailable(e) ? "\tupdate available" : "") : ""));
         }
       }
-      System.out.println(entries.size() + " entries, "
+      System.out.println(countLabel(entries) + ", "
           + updatesSummary(entries, installs));
       return 0;
     }
@@ -2392,6 +2592,12 @@ public final class JavaDistroClient {
       openFolder.setText(info != null && info.present() && info.path != null
           ? "Open Installed Location"
           : e.isModel() ? "Open Models Folder" : "Open Downloads Folder");
+      // Legacy-migration state stated where the user reads status:
+      // migrated, or unverified legacy not installed/never opened.
+      if (info != null && !info.note.isEmpty()) {
+        status.setOk(info.present());
+        status.setText(info.note);
+      }
     }
 
     void setPalette(Theme.Palette p) {
@@ -2441,8 +2647,8 @@ public final class JavaDistroClient {
     client.entries = sorted(sample);
     GuiView view = client.new GuiView("Auto");
     for (Object row : sidebarRows(client.entries)) view.model.addElement(row);
-    view.countLabel.setText(sample.size() + " of " + sample.size() + " entries");
-    view.catalogState.setText(sample.size() + " entries · catalogue loaded");
+    view.countLabel.setText(countLabel(sample.size(), client.entries));
+    view.catalogState.setText(countLabel(client.entries) + " · catalogue loaded");
     view.status.setText("Ready. Every download is verified against its SHA-256 pin.");
     Entry sel = client.entries.get(selected);
     for (int i = 0; i < view.model.size(); i++)
@@ -2474,9 +2680,9 @@ public final class JavaDistroClient {
     int updates = updatesOf(client.entries, installs).size();
     int unknown = unknownCount(client.entries, installs);
     String summary = updatesSummary(client.entries, installs);
-    view.countLabel.setText(sample.size() + " of " + sample.size()
-        + " entries · " + summary);
-    view.catalogState.setText(sample.size() + " entries · " + summary);
+    view.countLabel.setText(countLabel(sample.size(), client.entries)
+        + " · " + summary);
+    view.catalogState.setText(countLabel(client.entries) + " · " + summary);
     view.catalogState.setOk(true);
     view.status.setText(updates > 0 || unknown > 0
         ? summary + ". Every download is verified against its SHA-256 pin."
@@ -2559,6 +2765,33 @@ public final class JavaDistroClient {
     } catch (Throwable ignored) { /* About is cosmetic; never block launch */ }
   }
 
+  /**
+   * The Desktop.open target for an installed entry, or null when
+   * Desktop.open must never receive it. A model always returns
+   * null (1.4.1 hard guard): its weights file is run through
+   * Ollama or revealed selected, never handed to an OS handler.
+   */
+  static Path desktopOpenTarget(Entry e, InstallInfo info) {
+    if (e.isModel() || info == null || info.path == null) return null;
+    return info.path;
+  }
+
+  /**
+   * Launch an installed entry. A model routes only to
+   * launchModel (Ollama when present, else reveal-selected +
+   * runtime-absent stated) and can never fall through to
+   * Desktop.open, including when launchModel itself fails.
+   */
+  static String launchInstalled(Entry e, InstallInfo info, Path modelsDir,
+      List<Path> candidates, Path ollamaApp, String osName) throws IOException {
+    if (e.isModel())
+      return launchModel(e, info, modelsDir, candidates, ollamaApp, osName);
+    Path open = desktopOpenTarget(e, info);
+    if (open != null && Desktop.isDesktopSupported())
+      Desktop.getDesktop().open(open.toFile());
+    return launchLabel(e, info) + " \u2014 " + info.path;
+  }
+
   /** Launch/Open with the target re-resolved now; stale links report plainly. */
   private void launchEntry(final Entry e, final GuiView view,
       final Runnable refreshInstalled) {
@@ -2566,11 +2799,9 @@ public final class JavaDistroClient {
       protected String doInBackground() throws Exception {
         InstallInfo info = resolveLaunch(e, defaultDownloadDir(),
             defaultAppDirs(), defaultModelsDir());
-        if (e.isModel())
-          return launchModel(e, info, defaultModelsDir());
-        if (Desktop.isDesktopSupported())
-          Desktop.getDesktop().open(info.path.toFile());
-        return launchLabel(e, info) + " — " + info.path;
+        return launchInstalled(e, info, defaultModelsDir(),
+            ollamaCandidates(), Paths.get("/Applications/Ollama.app"),
+            System.getProperty("os.name", ""));
       }
       protected void done() {
         try {
@@ -2631,8 +2862,8 @@ public final class JavaDistroClient {
             }
           }
         }
-        view.countLabel.setText(visible.size() + " of " + entries.size()
-            + " entries · " + updatesSummary(entries, installState));
+        view.countLabel.setText(countLabel(visible.size(), entries)
+            + " · " + updatesSummary(entries, installState));
       }
     };
 
@@ -2664,7 +2895,7 @@ public final class JavaDistroClient {
                 }
               view.rowRenderer.setInstalledIds(ids);
               view.rowRenderer.setUpdateInfo(updateInfo);
-              view.catalogState.setText(entries.size() + " entries · "
+              view.catalogState.setText(countLabel(entries) + " · "
                   + updatesSummary(entries, installState));
               view.catalogState.setOk(true);
               applyFilter.run(); // rebuild Available Updates section
@@ -2692,7 +2923,7 @@ public final class JavaDistroClient {
               get();
               applyFilter.run();
               refreshInstalledRef[0].run();
-              view.catalogState.setText(entries.size() + " entries · catalogue loaded");
+              view.catalogState.setText(countLabel(entries) + " · catalogue loaded");
               view.catalogState.setOk(true);
               view.status.setText("Ready. Every download is verified against its SHA-256 pin.");
             } catch (Exception ex) {

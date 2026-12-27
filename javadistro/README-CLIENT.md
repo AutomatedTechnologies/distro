@@ -1,4 +1,4 @@
-# JavaDistro client 1.4.0 — apps to /Applications, local LLMs to the models directory
+# JavaDistro client 1.4.1 — apps to /Applications, local LLMs to the models directory
 
 Detroit Automation Academy. The Java client for the restored catalogue
 at https://www.detroitautomationacademy.com/store/catalog.json
@@ -6,7 +6,7 @@ at https://www.detroitautomationacademy.com/store/catalog.json
 
 ## Run
 
-No Java installation required. 1.4.0 bundles a trimmed Java runtime
+No Java installation required. 1.4.1 bundles a trimmed Java runtime
 (Eclipse Temurin 17.0.8.1+1, jlink; GPL-2.0 with Classpath Exception,
 notices in `JavaDistro.app/Contents/runtime/legal/`).
 
@@ -40,6 +40,24 @@ Reinstall, and a catalogue pin/version change over a recorded
 install is Update. Open Installed Location reveals that entry's
 own model file selected in Finder. Entries without a `type`
 (or `"type": "app"`) behave exactly as before.
+
+1.4.1 is the legacy-model remedy: a pre-1.4.0 client treated
+models as apps and downloaded e.g. TinyLlama to
+`~/Downloads/JavaDistro/llm-tinyllama-tinyllama_latest.bin`,
+where Open handed the weights to Archive Utility. On
+detect/refresh, a model absent from the models directory whose
+legacy download (the exact old filename derivation) matches the
+catalogue size + SHA-256 pin is copy-verified into
+`~/Library/Application Support/JavaDistro/models/<modelFile>`,
+verified at the final path, recorded in the manifest, and only
+then presents installed (the legacy file is removed, completing
+the move). An unverified legacy file is never installed and
+never opened; the detail pane states that. A model entry never
+reaches `Desktop.open` or any OS file handler in any path and
+never presents "Open": Launch is Ollama when present, otherwise
+reveal-selected in Finder with Ollama stated required. Header,
+sidebar footer, and CLI counts state entries with the
+apps/models split (e.g. `65 entries · 25 apps · 40 models`).
 
 1.3.3 fixes install integrity: archive symlink entries (Electron framework links) are recreated as symlinks instead of regular text files, and every extracted file is verified by size and CRC-32 against the archive before the installed bundle is touched and again after copy; a mismatch stops the install with the prior bundle intact. Free space is checked before extraction. 1.3.2 added the allowDowngrade catalogue flag. A previous-version
 entry kept in parallel with a newer release of the same bundle

@@ -10,16 +10,20 @@ import javax.imageio.ImageIO;
 import javax.swing.*;
 
 /**
- * JavaDistro 1.4.0 MODEL entry type: schema parsing (app entries
+ * JavaDistro 1.4.1 MODEL entry type: schema parsing (app entries
  * byte-compatible), models-directory install with pin evidence,
  * launch-state semantics (absent/installed/unknown/update),
  * per-entry mapping (own model file revealed selected, never a
  * neighbour or the parent folder), Ollama launch mechanism
  * (create from the downloaded file, then run; embedding stated
  * and shown, never chat-run; Ollama absent stated, file
- * revealed), cluster entries, and render at desktop + phone
- * widths. Synthetic entries only; an optional catalogue path
- * argument is parsed read-only and must stay all-app.
+ * revealed), cluster entries, legacy pre-1.4.0 download migration
+ * (pin-verified moves in; unverified never installed, never
+ * opened, stated), the no-archive-route hard guard (a model never
+ * reaches Desktop.open / an OS handler, never presents "Open"),
+ * entries/apps/models count semantics, and render at desktop +
+ * phone widths. Synthetic entries only; an optional catalogue
+ * path argument is parsed read-only and must stay all-app.
  */
 public class ModelTest {
   static int pass = 0, fail = 0;
@@ -56,6 +60,15 @@ public class ModelTest {
       if (k instanceof JButton && k.isVisible())
         out.add(((JButton) k).getText());
       if (k instanceof Container) out.addAll(buttons((Container) k));
+    }
+    return out;
+  }
+
+  static java.util.List<String> labels(Container c) {
+    java.util.List<String> out = new ArrayList<>();
+    for (Component k : c.getComponents()) {
+      if (k instanceof JLabel) out.add(((JLabel) k).getText());
+      if (k instanceof Container) out.addAll(labels((Container) k));
     }
     return out;
   }
@@ -460,6 +473,169 @@ public class ModelTest {
     } catch (IOException ex) { launchAbsentThrew = true; }
     check("launch absent model: throws, never claims launch", launchAbsentThrew);
 
+    // ---------- 1.4.1 legacy migration ----------
+    check("version: 1.4.1", JavaDistroClient.VERSION.equals("1.4.1"));
+    // Rig shape: TinyLlama, version tinyllama:latest, blob URL with
+    // no dot in the last segment -> old app fileNameFor produced
+    // llm-tinyllama-tinyllama_latest.bin in ~/Downloads/JavaDistro.
+    byte[] tinyBytes = "tinyllama-weights".getBytes(StandardCharsets.UTF_8);
+    JavaDistroClient.Entry tiny = model("llm-tinyllama", "TinyLlama",
+        "tinyllama-latest.gguf", tinyBytes);
+    tiny.version = "tinyllama:latest";
+    tiny.downloadURL = "https://registry.ollama.ai/v2/library/tinyllama"
+        + "/blobs/sha256:" + tiny.sha256;
+    check("legacy name: exact old fileNameFor derivation (colon->_)",
+        JavaDistroClient.legacyModelFileName(tiny)
+            .equals("llm-tinyllama-tinyllama_latest.bin")
+        && JavaDistroClient.fileNameFor(tiny).equals("tinyllama-latest.gguf"));
+    Path dlL = Files.createTempDirectory("jd141-dl");
+    Path modelsL = Files.createTempDirectory("jd141-models");
+    Files.write(dlL.resolve("llm-tinyllama-tinyllama_latest.bin"), tinyBytes);
+    JavaDistroClient.InstallInfo migrated =
+        JavaDistroClient.detectModel(tiny, dlL, modelsL);
+    check("legacy verified: migrated, installed current, Launch primary",
+        migrated.present() && migrated.current(tiny)
+        && migrated.path.equals(modelsL.resolve("tinyllama-latest.gguf"))
+        && JavaDistroClient.verify(tiny, migrated.path)
+        && JavaDistroClient.primaryLabel(tiny, migrated).equals("Launch"));
+    check("legacy verified: legacy file moved away, manifest recorded",
+        !Files.exists(dlL.resolve("llm-tinyllama-tinyllama_latest.bin"))
+        && "tinyllama:latest".equals(
+            JavaDistroClient.readManifest(dlL).get("llm-tinyllama.version"))
+        && JavaDistroClient.readManifest(dlL)
+            .get("llm-tinyllama.path").endsWith("tinyllama-latest.gguf")
+        && tiny.sha256.equals(
+            JavaDistroClient.readManifest(dlL).get("llm-tinyllama.sha256")));
+    check("legacy verified: migration stated in note + detail status",
+        migrated.note.contains("migrated legacy download")
+        && migrated.note.contains("pin verified")
+        && JavaDistroClient.detailStatusText(tiny, migrated)
+            .contains("migrated legacy download"));
+    check("legacy verified: re-detect stays installed, no legacy needed",
+        JavaDistroClient.detectModel(tiny, dlL, modelsL).current(tiny));
+    // unverified legacy, size mismatch: absent, stated, untouched
+    Path dlU = Files.createTempDirectory("jd141-dlu");
+    Path modelsU = Files.createTempDirectory("jd141-modelsu");
+    Files.write(dlU.resolve("llm-tinyllama-tinyllama_latest.bin"),
+        "short".getBytes(StandardCharsets.UTF_8));
+    JavaDistroClient.InstallInfo unverified =
+        JavaDistroClient.detectModel(tiny, dlU, modelsU);
+    check("legacy unverified (size): not installed, Install primary",
+        !unverified.present()
+        && JavaDistroClient.primaryLabel(tiny, unverified).equals("Install")
+        && !JavaDistroClient.secondaryLaunchVisible(tiny, unverified)
+        && !Files.exists(modelsU.resolve("tinyllama-latest.gguf")));
+    check("legacy unverified (size): stated, file untouched, no manifest",
+        unverified.note.contains("does not match the catalogue pin")
+        && unverified.note.contains("never opened")
+        && JavaDistroClient.detailStatusText(tiny, unverified)
+            .contains("never opened")
+        && Files.exists(dlU.resolve("llm-tinyllama-tinyllama_latest.bin"))
+        && JavaDistroClient.readManifest(dlU).get("llm-tinyllama.version") == null);
+    // unverified legacy, same size wrong hash
+    byte[] wrongSame = new byte[tinyBytes.length];
+    Arrays.fill(wrongSame, (byte) 'Z');
+    Files.write(dlU.resolve("llm-tinyllama-tinyllama_latest.bin"), wrongSame);
+    JavaDistroClient.InstallInfo unverified2 =
+        JavaDistroClient.detectModel(tiny, dlU, modelsU);
+    check("legacy unverified (hash): not installed, stated, untouched",
+        !unverified2.present()
+        && unverified2.note.contains("does not match the catalogue pin")
+        && !Files.exists(modelsU.resolve("tinyllama-latest.gguf"))
+        && Files.exists(dlU.resolve("llm-tinyllama-tinyllama_latest.bin")));
+    // legacy present but models file present unevidenced: no overwrite
+    Files.write(modelsU.resolve("tinyllama-latest.gguf"), wrongSame);
+    Files.write(dlU.resolve("llm-tinyllama-tinyllama_latest.bin"), tinyBytes);
+    JavaDistroClient.InstallInfo noOverwrite =
+        JavaDistroClient.detectModel(tiny, dlU, modelsU);
+    check("legacy + present unevidenced file: unknown, nothing overwritten",
+        noOverwrite.present() && noOverwrite.versionUnknown(tiny)
+        && JavaDistroClient.primaryLabel(tiny, noOverwrite).equals("Reinstall")
+        && Arrays.equals(Files.readAllBytes(
+            modelsU.resolve("tinyllama-latest.gguf")), wrongSame)
+        && Files.exists(dlU.resolve("llm-tinyllama-tinyllama_latest.bin")));
+    // legacy name from a .gguf download URL (old client kept that name)
+    JavaDistroClient.Entry ggufLegacy = model("gguf-legacy", "GGUF Legacy",
+        "gguf-legacy-q4.gguf", bytesA);
+    ggufLegacy.downloadURL = "https://example.invalid/models/gguf-legacy.gguf";
+    Path dlG = Files.createTempDirectory("jd141-dlg");
+    Path modelsG = Files.createTempDirectory("jd141-modelsg");
+    Files.write(dlG.resolve("gguf-legacy.gguf"), bytesA);
+    check("legacy .gguf name: old derivation migrates verified file",
+        JavaDistroClient.legacyModelFileName(ggufLegacy)
+            .equals("gguf-legacy.gguf")
+        && JavaDistroClient.detectModel(ggufLegacy, dlG, modelsG)
+            .current(ggufLegacy)
+        && Files.exists(modelsG.resolve("gguf-legacy-q4.gguf"))
+        && !Files.exists(dlG.resolve("gguf-legacy.gguf")));
+
+    // ---------- 1.4.1 no-archive-route hard guard ----------
+    // Every model state: primary/launch wording is never "Open".
+    check("guard: model labels never Open in any state",
+        !JavaDistroClient.primaryLabel(mA, absent).equals("Open")
+        && !JavaDistroClient.primaryLabel(mA, cur).equals("Open")
+        && !JavaDistroClient.primaryLabel(mA, unk2).equals("Open")
+        && !JavaDistroClient.primaryLabel(mA2, upd).equals("Open")
+        && JavaDistroClient.launchLabel(mA, absent).equals("Launch")
+        && JavaDistroClient.launchLabel(mA, cur).equals("Launch")
+        && JavaDistroClient.launchLabel(mA, unk2).equals("Launch")
+        && JavaDistroClient.launchLabel(tiny, unverified).equals("Launch"));
+    check("guard: Desktop.open target is null for models, path for apps",
+        JavaDistroClient.desktopOpenTarget(mA, cur) == null
+        && JavaDistroClient.desktopOpenTarget(tiny, migrated) == null
+        && JavaDistroClient.desktopOpenTarget(parsed.get(0),
+            new JavaDistroClient.InstallInfo(
+                JavaDistroClient.InstallState.DOWNLOADED,
+                dl.resolve("legacy.zip"), "1"))
+            .equals(dl.resolve("legacy.zip")));
+    check("guard: reveal fallback opens parent folder, never weights",
+        JavaDistroClient.desktopFallbackTarget(cur.path).equals(models)
+        && !JavaDistroClient.desktopFallbackTarget(cur.path).equals(cur.path)
+        && JavaDistroClient.desktopFallbackTarget(models).equals(models));
+    check("guard: open-location command is reveal-selected (-R) only",
+        JavaDistroClient.revealCommand(cur.path, "Mac OS X").equals(
+            Arrays.asList("/usr/bin/open", "-R", cur.path.toString()))
+        && JavaDistroClient.openLocationTarget(cur, models).equals(cur.path)
+        && JavaDistroClient.openLocationTarget(absent, models).equals(models));
+    String guardMsg = JavaDistroClient.launchInstalled(mA, cur, models,
+        Arrays.asList(Paths.get("/nonexistent/ollama")),
+        Paths.get("/nonexistent/Ollama.app"), "Mac OS X");
+    check("guard: launch without Ollama reveals + states required, no Open",
+        guardMsg.contains("Ollama is required")
+        && guardMsg.contains("model-a.gguf")
+        && !guardMsg.contains("Archive"));
+    boolean guardThrew = false;
+    try {
+      JavaDistroClient.launchInstalled(mC,
+          JavaDistroClient.detectModel(mC, dl, models), models,
+          Arrays.asList(fakeOllama), fakeApp, "Linux");
+    } catch (IOException ex) { guardThrew = true; }
+    check("guard: absent model launch throws, never falls to Desktop.open",
+        guardThrew);
+
+    // ---------- 1.4.1 count semantics ----------
+    java.util.List<JavaDistroClient.Entry> sixtyFive = new ArrayList<>();
+    for (int i = 0; i < 25; i++) {
+      JavaDistroClient.Entry e = new JavaDistroClient.Entry();
+      e.id = "app" + i; e.type = "app"; sixtyFive.add(e);
+    }
+    for (int i = 0; i < 40; i++) {
+      JavaDistroClient.Entry e = new JavaDistroClient.Entry();
+      e.id = "model" + i; e.type = "model"; sixtyFive.add(e);
+    }
+    check("count: 65 entries split apps/models",
+        JavaDistroClient.countLabel(sixtyFive)
+            .equals("65 entries \u00b7 25 apps \u00b7 40 models"));
+    check("count: visible-of-total keeps the split",
+        JavaDistroClient.countLabel(3, sixtyFive)
+            .equals("3 of 65 entries \u00b7 25 apps \u00b7 40 models")
+        && JavaDistroClient.countLabel(65, sixtyFive)
+            .equals("65 entries \u00b7 25 apps \u00b7 40 models"));
+    check("count: singular forms",
+        JavaDistroClient.countLabel(Arrays.asList(
+            sixtyFive.get(0), sixtyFive.get(25)))
+            .equals("2 entries \u00b7 1 app \u00b7 1 model"));
+
     // ---------- render: desktop + phone ----------
     String outDir = a.length > 1 ? a[1] : ".";
     java.util.List<JavaDistroClient.Entry> sample = Arrays.asList(mA, mB,
@@ -481,7 +657,16 @@ public class ModelTest {
           + " buttons=" + btns);
       check("render " + size[0] + "x" + size[1]
           + ": Launch + Open Installed Location for installed model",
-          btns.contains("Launch") && btns.contains("Open Installed Location"));
+          btns.contains("Launch") && btns.contains("Open Installed Location")
+          && !btns.contains("Open"));
+      java.util.List<String> lbls = labels(panel);
+      boolean splitShown = false;
+      for (String t : lbls)
+        if (t != null && t.contains("3 entries \u00b7 1 app \u00b7 2 models"))
+          splitShown = true;
+      check("render " + size[0] + "x" + size[1]
+          + ": header/footer count states entries/apps/models split",
+          splitShown);
       Set<Integer> colors = new HashSet<>();
       for (int y = 0; y < size[1]; y += 7)
         for (int x = 0; x < Math.min(348, size[0]); x += 7)
@@ -489,7 +674,7 @@ public class ModelTest {
       check("render " + size[0] + "x" + size[1] + ": sidebar rendered ("
           + colors.size() + " colors)", colors.size() > 12);
       if (!Boolean.getBoolean("jd.skipWrites")) {
-        File out = new File(outDir + "/javadistro-1.4.0-model-"
+        File out = new File(outDir + "/javadistro-1.4.1-model-"
             + size[0] + "x" + size[1] + ".png");
         ImageIO.write(img, "png", out);
         check("render " + size[0] + "x" + size[1] + ": png written",

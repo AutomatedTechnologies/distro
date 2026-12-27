@@ -20,5 +20,5 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - name: Verify JavaDistro 1.4.0 on macOS
-        run: sh javadistro/verify-1.4.0.sh
+      - name: Verify JavaDistro 1.4.1 on macOS
+        run: sh javadistro/verify-1.4.1.sh

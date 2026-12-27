@@ -38,10 +38,10 @@ public class DowngradeTest {
   }
 
   public static void main(String[] a) throws Exception {
-    check("VERSION is 1.4.0", JavaDistroClient.VERSION.equals("1.4.0"));
-    check("about text carries 1.4.0, no runtime version",
+    check("VERSION is 1.4.1", JavaDistroClient.VERSION.equals("1.4.1"));
+    check("about text carries 1.4.1, no runtime version",
         JavaDistroClient.aboutText().equals(
-            "JavaDistro\nVersion 1.4.0\nDetroit Automation Academy"));
+            "JavaDistro\nVersion 1.4.1\nDetroit Automation Academy"));
 
     JavaDistroClient.Entry prev = e("minion-previous",
         "Minion (previous version)", "0.4.4", true);
